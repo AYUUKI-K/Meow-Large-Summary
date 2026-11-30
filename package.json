@@ -1,0 +1,10 @@
+{
+  "name": "meow-large-summary",
+  "private": true,
+  "description": "SillyTavern extension. This file only holds development scripts; there are no dependencies.",
+  "scripts": {
+    "test": "node --check index.js && node --experimental-vm-modules --test tests/regression.mjs tests/regressions.cjs tests/ui-model.mjs tests/summary-stream.mjs tests/summary-job.mjs tests/history-performance.mjs tests/host-compatibility.mjs tests/host-contracts.mjs tests/source-coverage.mjs tests/tauri-prompt-preview.mjs tests/gemini-shield.mjs",
+    "hosts": "node scripts/fetch-compat-hosts.mjs",
+    "smoke": "node tests/ui-smoke.mjs 8786"
+  }
+}

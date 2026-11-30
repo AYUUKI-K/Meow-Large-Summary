@@ -97,3 +97,4 @@ git switch -c main --track origin/main
 - [兼容性说明](COMPATIBILITY.md)：SillyTavern 与 TauriTavern 的支持范围和已知边界。
 - [可选集成接口](INTEGRATION.md)：供蓝图、其他预设或扩展接入，共用原有面板与总结引擎；普通用户无需配置。
 - [更新日志](CHANGELOG.md)：历版更新记录。
+- [开发指引](AGENTS.md)：目录结构、测试命令（`npm test`）和维护约束，给参与开发的人和 AI 看。

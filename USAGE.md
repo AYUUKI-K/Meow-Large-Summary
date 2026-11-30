@@ -132,10 +132,12 @@
 
 ## 开发检查
 
+需要 Node.js 22，无需安装依赖。开发约定见 [AGENTS.md](AGENTS.md)。
+
 ```sh
-node --experimental-vm-modules --test tests/regression.mjs tests/regressions.cjs tests/ui-model.mjs tests/summary-stream.mjs tests/host-compatibility.mjs tests/source-coverage.mjs tests/tauri-prompt-preview.mjs tests/gemini-shield.mjs
-node --check index.js
-node tests/ui-smoke.mjs 8786
+npm test          # 语法检查 + 全部回归
+npm run hosts     # 拉取固定版本宿主源码到 output/hosts，之后宿主契约测试不再跳过
+npm run smoke     # 本地模拟酒馆 http://127.0.0.1:8786
 ```
 
 使用已有 Playwright CLI 打开上述本地模拟页后，可执行触屏入口及浮窗遮挡回归（会创建并关闭独立的浏览器 context）：

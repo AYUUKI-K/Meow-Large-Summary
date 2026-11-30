@@ -1,3 +1,23 @@
+# Local reference dumps from SillyTavern
 SillyTavern_Macros.txt
 slash_command.txt
+
+# Regenerable: pinned host sources (scripts/fetch-compat-hosts.mjs), browser test output
 output/
+.playwright-cli/
+test-results/
+node_modules/
+*.log
+
+# Credentials never belong here
+.env
+.env.*
+*.pem
+*.key
+secrets.*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
