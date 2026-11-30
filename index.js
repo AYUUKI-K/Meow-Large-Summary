@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.7.0';
+const EXTENSION_VERSION = '1.7.1';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -574,9 +574,8 @@ function scheduleDisabledCleanup({ bookName = settings.worldBookName } = {}) {
         archiveEditInProgress = true;
         lockSending();
         try {
-            await context.updateWorldInfoList();
-            if (!stillDisabled()) return;
-            if (!(await worldInfoNames(context)).includes(bookName)) return;
+            const listed = await hasWorldBook(context, bookName);
+            if (!stillDisabled() || !listed) return;
             const data = await readWorldBookData(context, bookName);
             if (!stillDisabled()) return;
             const owned = listOwnedEntries(data);
@@ -592,8 +591,6 @@ function scheduleDisabledCleanup({ bookName = settings.worldBookName } = {}) {
                     || saved.content !== entry.content
                     || JSON.stringify(saved.extensions) !== JSON.stringify(entry.extensions);
             })) throw new Error('总结条目关闭后未能读回确认，请在世界书中手动关闭总结条目。');
-            await context.updateWorldInfoList();
-            if (!stillDisabled()) return;
             context.reloadWorldInfoEditor?.(bookName);
         } finally {
             archiveEditInProgress = false;
@@ -1693,15 +1690,23 @@ async function ensureWorldBook(context = getContext()) {
     }
 }
 
+// ST's list refresh (/api/settings/get) returns the whole settings bundle,
+// every preset included, so it can be tens of MB. Trust the live list and only
+// refresh on a miss. /worldinfo/get returns an empty dummy book for a missing
+// file, so a miss must be confirmed by a fresh list before creating anything.
+async function hasWorldBook(context, name) {
+    if ((await worldInfoNames(context)).includes(name)) return true;
+    await context.updateWorldInfoList();
+    return (await worldInfoNames(context)).includes(name);
+}
+
 async function prepareWorldBook(context, name, { create = true, readOnly = false } = {}) {
     if (!settings.enabled && !readOnly) return null;
     if (readOnly) create = false;
     const revision = enabledRevision;
-    await context.updateWorldInfoList();
+    const listed = await hasWorldBook(context, name);
     if ((!settings.enabled && !readOnly) || revision !== enabledRevision) return null;
-    // /worldinfo/get returns an empty dummy book even when no file exists.
-    // Only the refreshed file list can establish whether creation is needed.
-    if (!(await worldInfoNames(context)).includes(name)) {
+    if (!listed) {
         if (!create) return null;
         await context.saveWorldInfo(name, { entries: {} }, true);
         if (!settings.enabled || revision !== enabledRevision) return null;
@@ -1906,18 +1911,22 @@ async function activateWorldBook(context = getContext()) {
     const findOption = () => [...document.querySelectorAll('#world_info option')]
         .find(item => item.textContent?.trim() === name);
 
-    await context.updateWorldInfoList?.();
-    if (!settings.enabled || revision !== enabledRevision) return;
+    // Already mounted is the normal case on every chat switch: no list refresh.
     let option = findOption();
-    if (!option) throw new Error(`世界书“${name}”已保存，但未出现在全局世界书列表中。请刷新酒馆后重试。`);
-    if (!option.selected) {
-        // Use the same change event as a manual global-book selection. This also
-        // updates Select2, ST's selected_world_info and its persisted settings.
-        option.selected = true;
-        option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+    if (!option) {
         await context.updateWorldInfoList?.();
+        if (!settings.enabled || revision !== enabledRevision) return;
         option = findOption();
     }
+    if (!option) throw new Error(`世界书“${name}”已保存，但未出现在全局世界书列表中。请刷新酒馆后重试。`);
+    if (option.selected) return;
+    // Use the same change event as a manual global-book selection. This also
+    // updates Select2, ST's selected_world_info and its persisted settings.
+    option.selected = true;
+    option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+    // Rebuild the options from ST's state to confirm the selection persisted.
+    await context.updateWorldInfoList?.();
+    option = findOption();
     if (!option?.selected) {
         throw new Error(`世界书“${name}”已创建，但没有成功挂载到全局世界书。请在酒馆顶部的全局世界书列表中手动启用一次。`);
     }
@@ -3156,6 +3165,9 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
     const stillEnabled = () => settings.enabled && revision === enabledRevision;
     installVisibilityCommandHooks();
     const context = getContext();
+    // The refresh button asks for a fresh world list; plain chat switches trust the live one.
+    if (reviewSource) await context.updateWorldInfoList();
+    if (!stillEnabled()) return;
     let archiveInfo = await ensureArchive(context);
     if (!stillEnabled()) return;
     if (archiveInfo && settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
@@ -4631,7 +4643,8 @@ async function renderSettings() {
         getChatModel = api.getChatCompletionModel;
         syncActionState();
     }).catch(() => {});
-    void updateWorldBookStatus();
+    // ST has just loaded the world list itself; the refresh button re-reads it.
+    void updateWorldBookStatus({ refresh: false });
     if (settings.enabled) void checkForUpdate({ silent: true });
     else setStatus('插件已关闭，不再检查上下文或切换总结条目喵。');
 }

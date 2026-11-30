@@ -2422,6 +2422,26 @@ test('disabled startup and chat sync do not read books, create metadata, lock se
     assert.equal(f.notices.length, 0);
 });
 
+test('chat switch with a listed, mounted book skips the heavy world-list refresh; a miss still refreshes once', async () => {
+    const f = await fixture({ autoEnabled: true });
+    const name = f.api.state().settings.worldBookName;
+    await f.context.saveWorldInfo(name, { entries: { 0: ownedSummaryEntry(0, 'archive-old') } });
+    const option = { textContent: name, selected: true };
+    const all = f.sandbox.document.querySelectorAll;
+    f.sandbox.document.querySelectorAll = selector => selector === '#world_info option' ? [option] : all(selector);
+    f.api.evaluate('updateWorldBookStatus = async () => {};');
+    let lists = 0;
+    f.context.updateWorldInfoList = async () => { lists++; };
+    await f.api.evaluate('scheduleChatSync()');
+    assert.equal(lists, 0, 'a normal chat switch must not download the settings bundle');
+    assert.ok(!f.notices.some(notice => notice.kind === 'error'));
+    assert.equal(f.api.state().sendLockDepth, 0);
+    // A stale negative list must still be confirmed before deciding the book is missing.
+    f.context.getWorldInfoNames = () => [];
+    assert.equal(await f.api.evaluate(`hasWorldBook(getContext(), ${JSON.stringify(name)})`), false);
+    assert.equal(lists, 1);
+});
+
 test('opening an automatic-summary chat only syncs memory and defers prompt counting until a reply', async () => {
     const f = await fixture({ autoEnabled: true });
     let syncs = 0;
@@ -4010,7 +4030,7 @@ test('one summary reuses its initial book while retaining fresh conflict reads a
     f.api.evaluate('requestMainApiSummary = async () => "总结"; waitForCurrentGeneration = async () => true; activateWorldBook = async () => {}; updateWorldBookStatus = async () => {}; renderDirectory = async () => {}; verifySummaryInjection = async () => {};');
     assert.equal(await f.api.runLargeSummary(), true);
     assert.equal(reads, 5);
-    assert.equal(lists, 2);
+    assert.equal(lists, 0, 'a listed book must not trigger the heavy settings-bundle refresh');
     assert.equal(f.writes.length, 2);
     assert.deepEqual(f.executed, ['/hide 0-9']);
 });
