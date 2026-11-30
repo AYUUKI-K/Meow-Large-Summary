@@ -1,5 +1,12 @@
 # 兼容性核验
 
+## 1.8.0 临时点亮与删书恢复（2026-11-30）
+
+- 注入改为监听 `WORLDINFO_ENTRIES_LOADED`，只替换宿主本次扫描的临时数组元素，不修改缓存的世界书对象。固定源码契约确认 ST 1.14–1.18、TT 2.3.0 和 TT Canary 都在 `entry.disable == true` 过滤之前发出该事件，且每次生成都会重新发出。
+- 发送前检查读取 `#world_info` 的选项；没有选项时，在 1.18 及以上用 `getWorldInfoNames()` 二次确认，再判定书被删除。重新启用复用与手动勾选相同的 `change` 事件；契约确认宿主的处理函数在任何 `await` 之前同步更新 `selected_world_info`，所以本次生成就能读到。
+- 保存后的注入验证仍走原有的扫描确认（1.15+ 用 `WORLDINFO_SCAN_DONE`，1.14 用带标记的二次预览），现在同时验证了临时点亮本身。
+- 本轮未在真实酒馆、TT 原生 WebView 或真实模型上实测；回归与宿主契约检查见 CHANGELOG。
+
 ## 1.7.0 外部线路（2026-11-30）
 
 - 1.6.2 及更早版本没有 `setExternalRoute`。调用方先判断 `window.MeowLargeSummary?.getState()?.capabilities?.externalRoute`，再注册；默认主 API 和独立副 API 仍照常可用。

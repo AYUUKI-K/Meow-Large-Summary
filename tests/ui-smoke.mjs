@@ -38,8 +38,8 @@ const eventSource = {
  makeFirst(event, fn) { this.removeListener(event, fn); handlers.set(event,new Set([fn,...(handlers.get(event) ?? [])])); },
  async emit(event, ...args) { for(const fn of [...(handlers.get(event) ?? [])]) await fn(...args); }
 };
-const eventTypes=Object.fromEntries(['APP_READY','SETTINGS_UPDATED','GENERATION_STARTED','GENERATION_AFTER_COMMANDS','GENERATE_AFTER_DATA','CHAT_COMPLETION_PROMPT_READY','CHAT_COMPLETION_SETTINGS_READY','WORLDINFO_SCAN_DONE','MESSAGE_RECEIVED','MESSAGE_SENT','MESSAGE_DELETED','MESSAGE_UPDATED','MESSAGE_SWIPED','GENERATION_ENDED','CHAT_CHANGED','CHAT_CREATED'].map(x=>[x,x]));
-if(legacy){delete eventTypes.WORLDINFO_SCAN_DONE;eventTypes.WORLDINFO_ENTRIES_LOADED='WORLDINFO_ENTRIES_LOADED';}
+const eventTypes=Object.fromEntries(['APP_READY','SETTINGS_UPDATED','GENERATION_STARTED','GENERATION_AFTER_COMMANDS','GENERATE_AFTER_DATA','CHAT_COMPLETION_PROMPT_READY','CHAT_COMPLETION_SETTINGS_READY','WORLDINFO_SCAN_DONE','WORLDINFO_ENTRIES_LOADED','MESSAGE_RECEIVED','MESSAGE_SENT','MESSAGE_DELETED','MESSAGE_UPDATED','MESSAGE_SWIPED','GENERATION_ENDED','CHAT_CHANGED','CHAT_CREATED'].map(x=>[x,x]));
+if(legacy)delete eventTypes.WORLDINFO_SCAN_DONE;
 const saved=JSON.parse(localStorage.getItem('mewo-smoke-state') || 'null');
 const context={
  chatId:saved?.chatId ?? 'smoke-chat',characterId:0,characters:[{name:'测试角色',avatar:'smoke.png',chat:'smoke-chat'}],groupId:null,
@@ -68,7 +68,8 @@ const context={
     lore.globalLore.push({...entry,world:option.value});
    }
   }
-  if(legacy)await eventSource.emit(eventTypes.WORLDINFO_ENTRIES_LOADED,lore);
+  // Like every supported host: loaded entries are announced before disabled ones are dropped.
+  await eventSource.emit(eventTypes.WORLDINFO_ENTRIES_LOADED,lore);
   for(const entry of lore.globalLore){
    if(entry.disable || !entry.constant || window.smoke.failBudget)continue;
    entries.set(entry.world+'.'+entry.uid,entry);
@@ -104,6 +105,14 @@ for(const [key,label] of [['failBudget','模拟世界书预算不足'],['truncat
 const editOld=document.createElement('button');editOld.id='fixture-edit-old';editOld.textContent='修改已总结的旧剧情';
 editOld.onclick=async()=>{context.chat[0].mes+='旧剧情已纠正。';persist();await eventSource.emit(eventTypes.MESSAGE_UPDATED,0);};
 document.querySelector('#fixture-controls').append(editOld);
+const bookName=()=>context.extensionSettings.auto_large_summary.worldBookName;
+const deleteBook=document.createElement('button');deleteBook.id='fixture-delete-book';deleteBook.textContent='删除大总结世界书';
+deleteBook.onclick=async()=>{await fetch('/fixture/delete',{method:'POST',body:JSON.stringify({name:bookName()})});await context.updateWorldInfoList();};
+const unmountBook=document.createElement('button');unmountBook.id='fixture-unmount-book';unmountBook.textContent='取消大总结世界书的全局启用';
+unmountBook.onclick=()=>{for(const option of document.querySelector('#world_info').options)if(option.value===bookName())option.selected=false;};
+const sendNormal=document.createElement('button');sendNormal.id='fixture-send';sendNormal.textContent='模拟发送一条消息';
+sendNormal.onclick=()=>context.generate('normal');
+document.querySelector('#fixture-controls').append(deleteBook,unmountBook,sendNormal);
 document.querySelector('#fixture-new').onclick=async()=>{
  context.chatId='林间驿站 · '+Date.now().toString().slice(-5);
  context.chat=Array.from({length:100},(_,i)=>({mes:'第 '+i+' 层的测试剧情和人物约定。',name:i%2?'测试角色':'用户',is_user:!(i%2),is_system:false}));
@@ -146,6 +155,7 @@ const server = http.createServer(async (request, response) => {
         const body = raw ? JSON.parse(raw) : {};
         if (url.pathname === '/api/worldinfo/get') return send(books[body.name] ?? { entries: {} });
         if (url.pathname === '/fixture/save') { books[body.name] = body.data; return send({ ok: true }); }
+        if (url.pathname === '/fixture/delete') { delete books[body.name]; return send({ ok: true }); }
         if (url.pathname === '/api/backends/chat-completions/generate') {
             modelCalls += 1;
             await new Promise(resolve => setTimeout(resolve, 600));

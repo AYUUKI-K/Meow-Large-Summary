@@ -42,7 +42,7 @@ test('1.14 end-to-end save and hide requires both unmarked and entry-traced prev
     f.prepareSummary();
     f.api.evaluate('verifySummaryInjection = __fixtures.verifyInjection;');
     delete f.context.eventTypes.WORLDINFO_SCAN_DONE;
-    f.context.eventTypes.WORLDINFO_ENTRIES_LOADED = 'entries-loaded';
+    f.context.eventSource.on('entries-loaded', f.api.evaluate('lightCurrentMemory'));
     let previews = 0;
     f.context.generate = async (_type, _options, dryRun) => {
         assert.equal(dryRun, true);
@@ -59,7 +59,7 @@ test('1.14 end-to-end save and hide requires both unmarked and entry-traced prev
     assert.equal(previews, 2);
     assert.deepEqual(f.executed, ['/hide 0-9']);
     assert.ok(!JSON.stringify(f.writes).includes('MEWO_VERIFY_'));
-    assert.equal(f.handlers.get('entries-loaded').size, 0);
+    assert.deepEqual([...f.handlers.get('entries-loaded')], [f.api.evaluate('lightCurrentMemory')], 'the verifier removes its own listener');
 });
 
 for (const [host, globals] of tauriHosts) for (const status of [404, 501]) test(`${host} missing post-processing route ${status} uses strict local preview without changing settings`, async () => {
@@ -640,6 +640,7 @@ async function fixture(savedSettings = {}, storageData = new Map(), extensionFol
         chat: Array.from({ length: 30 }, (_, i) => ({ mes: `楼层 ${i}`, name: i % 2 ? '角色 A' : '用户', is_user: !(i % 2), is_system: false })),
         chatMetadata: {}, extensionSettings: { auto_large_summary: structuredClone(legacyDefaults(savedSettings)) },
         eventTypes: { APP_READY: 'app-ready', SETTINGS_UPDATED: 'settings-updated', WORLDINFO_SCAN_DONE: 'worldinfo-scan-done',
+            WORLDINFO_ENTRIES_LOADED: 'entries-loaded',
             CHAT_COMPLETION_PROMPT_READY: 'prompt-ready', GENERATE_AFTER_DATA: 'after-data' },
         eventSource: {
             on(event, handler) { if (!handlers.has(event)) handlers.set(event, new Set()); handlers.get(event).add(handler); },
@@ -766,7 +767,7 @@ async function fixture(savedSettings = {}, storageData = new Map(), extensionFol
         interceptor: sandbox[manifest.generate_interceptor],
         prepareSummary({ nativeRequest = false, coverage = false } = {}) {
             api.evaluate(`ensureWorldBook = async () => __fixtures.book();
-                setArchiveActivation = async () => true;
+                prepareArchiveEntries = async () => true;
                 verifySummaryInjection = async () => {};
                 renderDirectory = async () => {};
                 waitForCurrentGeneration = async () => true;`);
@@ -776,6 +777,14 @@ async function fixture(savedSettings = {}, storageData = new Map(), extensionFol
             if (!nativeRequest) api.evaluate(`requestMainApiSummary = async () => '<details><summary>大总结</summary>事件记录</details>';`);
         },
     };
+}
+
+// What one world-info scan would inject: the stored book after lightCurrentMemory.
+function litUids(f, entries = f.sandbox.__fixtures.book().entries) {
+    const world = f.api.state().settings.worldBookName;
+    const lore = { globalLore: Object.values(entries).map(entry => ({ ...entry, world })), characterLore: [], chatLore: [], personaLore: [] };
+    f.api.evaluate('lightCurrentMemory')(lore);
+    return lore.globalLore.filter(entry => !entry.disable && entry.constant).map(entry => entry.uid);
 }
 
 function ownedSummaryEntry(uid, archiveId, cardKey = 'a.png') {
@@ -1384,10 +1393,9 @@ test('an old cleanup cannot deactivate a newly enabled archive after a delayed s
     await f.api.evaluate('enabledSaveChain');
     await new Promise(resolve => setTimeout(resolve, 0));
     await f.api.evaluate('chatSyncChain');
-    const current = f.writes.at(-1).data.entries;
-    assert.equal(current[0].disable, false);
-    assert.equal(current[0].constant, true);
-    assert.equal(current[1].disable, true);
+    // The delayed cleanup leaves every stored entry off; the re-enabled chat is still lit.
+    assert.ok(Object.values(f.writes.at(-1).data.entries).every(entry => entry.disable && !entry.constant));
+    assert.deepEqual(litUids(f), [0]);
     assert.equal(f.api.state().sendLockDepth, 0);
     assert.equal(f.api.evaluate('disabledCleanupPending'), 0);
 });
@@ -2457,13 +2465,13 @@ test('opening an automatic-summary chat only syncs memory and defers prompt coun
 
 test('reopening an existing chat defers historical hashing, but a summary checks history before generating', async () => {
     const f = await fixture();
-    f.api.evaluate('__fixtures.activate = setArchiveActivation;');
+    f.api.evaluate('__fixtures.activate = prepareArchiveEntries;');
     f.prepareSummary();
     assert.equal(await f.api.runLargeSummary({manual:true}), true);
     const originalBook = JSON.stringify(f.sandbox.__fixtures.book());
     const originalCommands = [...f.executed];
     f.context.chat[0].mes += ' changed while closed';
-    f.api.evaluate(`setArchiveActivation = __fixtures.activate;
+    f.api.evaluate(`prepareArchiveEntries = __fixtures.activate;
         activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};
         renderDirectory = async () => {};
         __fixtures.reviews = 0; __fixtures.review = updateSourceReview;
@@ -2496,11 +2504,11 @@ test('opening a new chat disables old memory without scanning old history', asyn
     f.setContext({...f.context,chatId:'new-chat',chat:[{mes:'opening',is_system:false}],chatMetadata:{}});
     f.api.evaluate(`activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};
         updateSourceReview = () => { throw new Error('new chat must not inspect old source'); };`);
+    const writes = f.writes.length;
     await f.api.evaluate('syncCurrentArchive()');
-    const persisted = f.sandbox.__fixtures.book().entries[0];
-    assert.equal(persisted.disable, true);
-    assert.equal(persisted.constant, false);
-    assert.equal(persisted.content, old.content, 'unrelated maintenance is deferred');
+    assert.equal(f.writes.length, writes, 'a chat switch never rewrites the book');
+    assert.deepEqual(litUids(f), [], 'the old chat memory is not injected into the new chat');
+    assert.equal(f.sandbox.__fixtures.book().entries[0].content, old.content, 'unrelated maintenance is deferred');
     f.api.evaluate('onChatContentChanged(0)');
 });
 
@@ -2520,7 +2528,7 @@ test('turning off invalidates an already queued chat sync and releases its lock'
 test('turning off during a book read prevents archive activation and further counting', async () => {
     const f = await fixture();
     f.api.evaluate(`prepareWorldBook = async () => { applyEnabledState(false); return { entries: {} }; };
-        setArchiveActivation = async () => { throw new Error('disabled activation'); };
+        prepareArchiveEntries = async () => { throw new Error('disabled activation'); };
         assemblePrompt = async () => { throw new Error('disabled count'); };`);
     await f.api.evaluate('scheduleChatSync()');
     await f.api.evaluate('enabledSaveChain');
@@ -2952,8 +2960,8 @@ test('automatic summary displays progress/success, verifies save, then hides and
     assert.equal(await f.api.runLargeSummary(), true);
     const entry = Object.values(f.writes[0].data.entries)[0];
     assert.equal(entry.preventRecursion, true);
-    assert.equal(entry.constant, true);
-    assert.equal(entry.disable, false);
+    assert.equal(entry.constant, false, 'stored entries stay off; each scan lights the current one');
+    assert.equal(entry.disable, true);
     assert.equal(f.executed[0], '/hide 0-9');
     assert.ok(f.notices.some(n => n.kind === 'info' && n.args[0].includes('正在大总结中') && n.args[2].timeOut > 0));
     assert.ok(f.notices.some(n => n.kind === 'success' && n.args[0].includes('本次新隐藏 10 条')));
@@ -3109,7 +3117,7 @@ for (const mixedOutput of [
     });
 }
 
-test('chat activation disables other archives and keeps recursion prevention on every owned entry', async () => {
+test('stored entries stay off with recursion prevention; each scan lights only the current chat, without a write on switch', async () => {
     const f = await fixture();
     await f.api.evaluate('ensureArchive()');
     const entry = (uid, archiveId, cardKey) => ({
@@ -3127,26 +3135,26 @@ test('chat activation disables other archives and keeps recursion prevention on 
         prepareWorldBook = async () => __fixtures.book();
         activateWorldBook = async () => {};
         updateWorldBookStatus = async () => {};`);
-    await f.api.evaluate(`setArchiveActivation('archive-a', { reconcileCursor: true })`);
+    await f.api.evaluate(`prepareArchiveEntries('archive-a', { reconcileCursor: true })`);
     const saved = f.writes.at(-1).data.entries;
-    assert.equal(saved[0].constant, true);
-    assert.equal(saved[0].disable, false);
-    assert.equal(saved[1].constant, false);
-    assert.equal(saved[1].disable, true);
-    assert.equal(saved[0].preventRecursion, true);
-    assert.equal(saved[1].preventRecursion, true);
-    assert.equal(saved[2].constant, true);
+    for (const uid of [0, 1]) {
+        assert.equal(saved[uid].constant, false);
+        assert.equal(saved[uid].disable, true);
+        assert.equal(saved[uid].preventRecursion, true);
+    }
+    assert.equal(saved[2].constant, true, 'a hand-written entry is never touched');
     assert.equal(saved[2].disable, false);
+    assert.deepEqual(litUids(f), [0, 2]);
     f.context.characters.push({ name: '角色 B', avatar: 'b.png', chat: 'chat-b' });
     f.setContext({ ...f.context, characterId: 1, chatId: 'chat-b', chatMetadata: {
         auto_large_summary: { archiveId: 'archive-b', cardKey: 'b.png', chatId: 'chat-b' },
     } });
-    await f.api.evaluate(`setArchiveActivation('archive-b', { reconcileCursor: true })`);
-    const switched = f.writes.at(-1).data.entries;
-    assert.equal(switched[0].constant, false);
-    assert.equal(switched[0].disable, true);
-    assert.equal(switched[1].constant, true);
-    assert.equal(switched[1].disable, false);
+    const writes = f.writes.length;
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(f.writes.length, writes);
+    assert.deepEqual(litUids(f), [1, 2]);
+    f.api.evaluate('settings.enabled = false');
+    assert.deepEqual(litUids(f), [2], 'a disabled plugin injects nothing even if an old book stored an entry on');
 });
 
 for (const [count, armed, expected] of [[59000, true, 0], [61000, true, 1], [80000, false, 0]]) {
@@ -3279,14 +3287,13 @@ test('ordinary new chats start without memory; explicitly importing a same-card 
     const target = bookEntry(f);
     assert.notEqual(target.extensions.auto_large_summary.archiveId, 'previous');
     assert.equal(target.content, source.content);
-    assert.equal(target.constant, true);
+    assert.deepEqual(litUids(f), [target.uid], 'only the imported copy is injected here');
     assert.equal(target.extensions.auto_large_summary.records[0].operation, 'carry');
     assert.equal(target.extensions.auto_large_summary.lastOperation, undefined);
     assert.equal(f.context.chatMetadata.auto_large_summary.lastSummarizedThrough, -1);
     assert.equal(f.context.chatMetadata.auto_large_summary.pendingContinuation, undefined);
     assert.deepEqual(f.context.chat, originalChat);
     assert.deepEqual(f.executed, []);
-    assert.equal(f.sandbox.__fixtures.book().entries[0].disable, true);
     assert.equal(f.api.evaluate('branchRecords(archiveRecords(currentSummaryEntry), [])[0].operation'), 'carry');
     const writes = f.writes.length;
     await f.api.evaluate('carrySummary(__fixtures.source, {intoCurrent:true})');
@@ -3678,7 +3685,7 @@ test('text-completion source-only generation excludes the current chat', async (
 test('renaming updates the existing directory entry without copying its history', async () => {
     const f = await fixture();
     f.context.chatMetadata.integrity = 'stable';
-    f.api.evaluate('__fixtures.realActivation = setArchiveActivation;');
+    f.api.evaluate('__fixtures.realActivation = prepareArchiveEntries;');
     f.prepareSummary();
     await f.api.runLargeSummary();
     const before = structuredClone(bookEntry(f));
@@ -3738,7 +3745,7 @@ test('reloading after undo keeps the empty entry inactive and its message recove
     delete g.context.chatMetadata.auto_large_summary.undoAtLength;
     await g.context.saveWorldInfo('喵喵大总结世界书', structuredClone(f.writes.at(-1).data));
     g.api.evaluate('ensureWorldBook = async () => __fixtures.book(); activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};');
-    await g.api.evaluate('setArchiveActivation(getContext().chatMetadata.auto_large_summary.archiveId, { reconcileCursor: true })');
+    await g.api.evaluate('prepareArchiveEntries(getContext().chatMetadata.auto_large_summary.archiveId, { reconcileCursor: true })');
     assert.equal(bookEntry(g).disable, true);
     assert.equal(g.api.evaluate('currentSummaryEntry.extensions.auto_large_summary.lastOperation.phase'), 'undone');
     assert.equal(g.controls.get('.als-restore').disabled, false);
@@ -3965,7 +3972,7 @@ test('successful injection confirmation precedes native hiding without mutating 
     assert.deepEqual(f.executed, ['/hide 0-9']);
 });
 
-test('failed settings persistence restores activation in the original book and preserves unrelated content', async () => {
+test('failed settings persistence restores the original book and preserves unrelated content', async () => {
     const f = await fixture();
     const original = { entries: { 0: ownedSummaryEntry(0, 'archive-a'), 1: { uid: 1, content: '手写条目', disable: false } } };
     await f.context.saveWorldInfo('喵喵大总结世界书', original);
@@ -3976,8 +3983,8 @@ test('failed settings persistence restores activation in the original book and p
     assert.equal(f.api.state().settings.worldBookName, '喵喵大总结世界书');
     assert.equal(f.api.evaluate('settingsDraft.worldBookName'), 'replacement-book');
     const restored = f.writes.at(-1).data;
-    assert.equal(restored.entries[0].disable, false);
-    assert.equal(restored.entries[0].constant, true);
+    assert.equal(restored.entries[0].disable, true, 'stored off like every summary entry');
+    assert.deepEqual(litUids(f), [0]);
     assert.equal(restored.entries[0].content, original.entries[0].content);
     assert.deepEqual(restored.entries[1], original.entries[1]);
     assert.equal(f.api.state().sendLockDepth, 0);
@@ -4073,7 +4080,7 @@ test('world-book status reuses an explicitly refreshed list but manual refresh s
     assert.equal(label.textContent, '新的世界书状态', 'an old response cannot replace a new book status');
 });
 
-test('archive activation groups many archives without repeatedly traversing the full world book', async () => {
+test('entry maintenance groups many archives without repeatedly traversing the full world book', async () => {
     const f = await fixture();
     await f.api.evaluate('ensureArchive()');
     const entries = {};
@@ -4093,13 +4100,12 @@ test('archive activation groups many archives without repeatedly traversing the 
     const save = f.context.saveWorldInfo;
     f.context.saveWorldInfo = (name, data) => save(name, JSON.parse(JSON.stringify(data)));
     f.api.evaluate('activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};');
-    await f.api.evaluate('setArchiveActivation("archive-a", {bookData: __fixtures.groupBook})');
+    await f.api.evaluate('prepareArchiveEntries("archive-a", {bookData: __fixtures.groupBook})');
     assert.ok(traversals < 20, `full-book traversals should not grow with archives: ${traversals}`);
     const saved = f.sandbox.__fixtures.book().entries;
     assert.equal(Object.keys(saved).length, 201);
     assert.equal(saved[0].extensions.auto_large_summary.records.length, 2);
-    assert.equal(saved[0].disable, false);
-    assert.equal(saved[2].disable, true);
+    assert.ok([0, 2].every(uid => saved[uid].disable && !saved[uid].constant));
     assert.equal(saved[999].content, '手写世界书');
     assert.equal(saved[999].disable, false);
 });
@@ -4516,4 +4522,140 @@ test('integration template override runs once without saving and new options are
     await assert.rejects(api.runManual({ template: '  ' }), /template/);
     await assert.rejects(api.runManual({ operation: 'summary', target: 3000 }), /target/);
     await assert.rejects(api.runManual({ operation: 'compress', target: 100 }), /target/);
+});
+
+// 1.8.0: deleting or unmounting the summary book while a chat still relies on it.
+async function summarizedChat() {
+    const f = await fixture();
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary(), true);
+    f.api.evaluate('updateWorldBookStatus = async () => {}; renderDirectory = async () => {};');
+    const name = f.api.state().settings.worldBookName;
+    const all = f.sandbox.document.querySelectorAll;
+    f.options = [];
+    f.sandbox.document.querySelectorAll = selector => selector === '#world_info option' ? f.options : all(selector);
+    f.send = (type = 'normal') => { let aborted = false; f.interceptor([], 1000, () => { aborted = true; }, type); return aborted; };
+    f.deleteBook = async () => { await f.context.saveWorldInfo(name, { entries: {} }); f.options = []; };
+    return { f, name, archive: f.context.chatMetadata.auto_large_summary };
+}
+
+test('a deleted book blocks normal sends, resets the stale cursor and restores from the chat backup without a model call', async () => {
+    const { f, name, archive } = await summarizedChat();
+    const saved = bookEntry(f);
+    assert.equal(archive.memoryBackup.content, saved.content, 'each saved summary is copied into the chat file');
+    await f.deleteBook();
+    assert.equal(f.send(), true, 'sending without the memory would silently forget the hidden floors');
+    assert.ok(archive.memoryLost);
+    assert.equal(archive.lastSummarizedThrough, -1, 'a later summary can no longer skip the lost floors');
+    assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), false);
+    assert.equal(f.api.evaluate('canSummarize(getContext(), false)'), false);
+    assert.equal(f.send('quiet'), false, 'quiet requests from other extensions are not blocked');
+    assert.ok(f.notices.some(notice => notice.kind === 'warning' && /世界书被删除/.test(notice.args[0])));
+    f.api.evaluate(`activateWorldBook = async () => {};
+        requestMainApiSummary = async () => { throw new Error('restoring a backup must not call the model'); };`);
+    const executed = f.executed.length;
+    assert.equal(await f.api.evaluate('restoreMemoryBackup()'), true);
+    const restored = bookEntry(f);
+    assert.equal(restored.content, saved.content);
+    assert.equal(restored.disable, true);
+    assert.equal(archive.memoryLost, undefined);
+    assert.equal(archive.lastSummarizedThrough, 9);
+    assert.equal(archive.round, 1);
+    assert.equal(f.executed.length, executed, 'visibility is untouched: the restored memory covers the hidden floors');
+    assert.ok(f.context.chat.slice(0, 10).every(message => message.is_system));
+    f.options = [{ textContent: name, selected: true }];
+    assert.equal(f.send(), false);
+    assert.deepEqual(litUids(f), [restored.uid]);
+    assert.equal(f.api.state().sendLockDepth, 0);
+});
+
+test('a book removed from the global list is re-enabled at send time without blocking or a network call', async () => {
+    const { f, name, archive } = await summarizedChat();
+    let dispatched = 0;
+    f.sandbox.Event = class { constructor(type, init) { Object.assign(this, { type, ...init }); } };
+    const option = { textContent: name, selected: false, parentElement: { dispatchEvent(event) { if (event.type === 'change') dispatched++; } } };
+    f.options = [option];
+    let requests = 0;
+    const fetch = f.sandbox.fetch;
+    f.sandbox.fetch = async (...args) => { requests++; return await fetch(...args); };
+    f.context.updateWorldInfoList = async () => { requests++; };
+    assert.equal(f.send(), false);
+    assert.equal(option.selected, true);
+    assert.equal(dispatched, 1);
+    assert.equal(requests, 0);
+    assert.equal(archive.memoryLost, undefined);
+    assert.equal(f.send(), false);
+    assert.equal(dispatched, 1, 'an already mounted book is left alone');
+});
+
+test('reopening a chat whose book was deleted marks the loss once; continuing keeps hidden originals restorable', async () => {
+    const { f, archive } = await summarizedChat();
+    await f.deleteBook();
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.ok(archive.memoryLost);
+    assert.equal(archive.round, 0);
+    assert.ok(archive.memoryBackup, 'the backup survives the loss');
+    assert.equal(archive.summaryHidden.changes.length, 10);
+    assert.equal(f.send(), true);
+    f.sandbox.window.confirm = () => false;
+    await f.api.evaluate('acceptMemoryLoss()');
+    assert.ok(archive.memoryLost, 'cancelling the confirmation changes nothing');
+    f.sandbox.window.confirm = () => true;
+    await f.api.evaluate('acceptMemoryLoss()');
+    assert.equal(archive.memoryLost, undefined);
+    assert.equal(f.send(), false);
+    assert.equal(f.api.evaluate('canSummarize(getContext(), true)'), true);
+    assert.ok(f.context.chat.slice(0, 10).every(message => message.is_system), 'originals stay hidden until the user restores them');
+});
+
+test('restoring hidden originals is also a valid answer to a lost book', async () => {
+    const { f, archive } = await summarizedChat();
+    await f.deleteBook();
+    await f.api.evaluate('syncCurrentArchive()');
+    f.sandbox.window.confirm = () => true;
+    assert.equal(await f.api.evaluate('restoreOrphanedMessages()'), true);
+    assert.equal(archive.memoryLost, undefined);
+    assert.ok(f.context.chat.every(message => !message.is_system));
+    assert.equal(f.send(), false);
+});
+
+test('a re-imported book clears the loss; an unsettled or pending-branch chat waits instead of sending without memory', async () => {
+    const { f, archive } = await summarizedChat();
+    const book = structuredClone(f.sandbox.__fixtures.book());
+    await f.deleteBook();
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.ok(archive.memoryLost);
+    await f.context.saveWorldInfo(f.api.state().settings.worldBookName, book);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(archive.memoryLost, undefined);
+    assert.equal(archive.lastSummarizedThrough, 9);
+    archive.branch = { pending: true };
+    assert.equal(f.send(), true);
+    delete archive.branch;
+    f.setContext({ ...f.context, chatId: 'branch-chat', chatMetadata: { ...f.context.chatMetadata, integrity: 'new-integrity',
+        auto_large_summary: { ...archive, chatIntegrity: 'old-integrity' } } });
+    f.api.evaluate('pendingChatSync = 1');
+    assert.equal(f.send(), true, 'a branch copy must not inject the parent memory before it gets its own archive');
+    assert.deepEqual(litUids(f), []);
+    f.setContext({ ...f.context, chatId: 'new-chat', chatMetadata: {} });
+    assert.equal(f.send(), false, 'a brand-new chat has no memory to wait for');
+    f.api.evaluate('pendingChatSync = 0');
+});
+
+test('the chat backup follows world-book edits and is created for older summaries on first open', async () => {
+    const { f, archive } = await summarizedChat();
+    const edited = structuredClone(f.sandbox.__fixtures.book());
+    const entry = Object.values(edited.entries)[0];
+    entry.content = '手改后的总结';
+    await f.context.saveWorldInfo(f.api.state().settings.worldBookName, edited);
+    await f.api.evaluate(`onWorldBookUpdated(settings.worldBookName)`);
+    assert.equal(archive.memoryBackup.content, '手改后的总结');
+    delete archive.memoryBackup;
+    let saves = 0;
+    f.context.saveMetadata = async () => { saves++; };
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(archive.memoryBackup.content, '手改后的总结');
+    assert.equal(saves, 1);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(saves, 1, 'an unchanged backup is not saved again');
 });

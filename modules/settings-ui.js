@@ -57,6 +57,8 @@ export function settingsMarkup(version) {
               <button type="button" class="menu_button als-primary als-next-action" hidden></button>
               <button type="button" class="menu_button als-resume" hidden>继续总结</button>
               <button type="button" class="menu_button als-restore-orphaned" hidden>恢复隐藏的原文</button>
+              <button type="button" class="menu_button als-restore-backup" hidden>从聊天存档恢复总结</button>
+              <button type="button" class="als-text-button als-accept-loss" hidden>不恢复，继续聊天</button>
               <button type="button" class="als-text-button als-discard-progress" hidden>放弃本次进度</button>
               <button type="button" class="menu_button als-primary als-run"><span>立即总结</span>${uiIcon('arrow')}</button>
               <p class="als-progress-note als-help" role="status" hidden></p>

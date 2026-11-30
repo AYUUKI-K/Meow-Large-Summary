@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.7.1';
+const EXTENSION_VERSION = '1.8.0';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -389,8 +389,7 @@ function blockSendInput(event) {
     event.preventDefault();
     event.stopImmediatePropagation();
     const message = !settings.enabled ? '正在停用旧总结条目，完成后就能发送喵。'
-        : pendingChatSync && !runInProgress && !thresholdCheckInProgress ? '正在同步当前聊天的总结条目，完成后即可发送。'
-            : '正在检查上下文或进行大总结，保存并隐藏旧楼层后才能继续发送。';
+        : '正在检查上下文或进行大总结，保存并隐藏旧楼层后才能继续发送。';
     notify('info', message, '', { preventDuplicates: true });
 }
 
@@ -1437,6 +1436,8 @@ async function ensureArchive(context = getContext()) {
         if (archive.archiveId === previousId) archive.archiveId += `-${Date.now()}-${Math.random().toString(36).slice(2)}`;
         delete archive.branch;
         delete archive.pendingContinuation;
+        delete archive.memoryBackup;
+        delete archive.memoryLost;
         if (transition === 'branch') archive.branch = {
             parentArchiveId: previousId, parentChatId, point: context.chat.length - 1, pending: true, needsRebuild: false,
         };
@@ -1553,6 +1554,152 @@ function rememberSummaryHides(context, archive, operation) {
     else delete archive.summaryHidden;
 }
 
+// The archive this chat may inject now. A fresh branch or new chat is not
+// settled until ensureArchive has given it its own archive ID.
+function settledArchive(context = getContext()) {
+    const current = getCharacterAndChat(context);
+    const archive = context?.chatMetadata?.[MODULE_NAME];
+    if (!current || !archive?.archiveId) return null;
+    const integrity = typeof context.chatMetadata.integrity === 'string' ? context.chatMetadata.integrity : '';
+    return archiveTransition(archive, current, integrity) === 'same' ? { current, archive } : null;
+}
+
+// Stored entries always stay off. Each scan lights only this chat's entry on
+// the host's transient lore copy, so switching chats never rewrites the book.
+function lightCurrentMemory(lore) {
+    const settled = settings?.enabled ? settledArchive() : null;
+    let lit = false;
+    for (const key of ['globalLore', 'characterLore', 'chatLore', 'personaLore']) {
+        const entries = lore?.[key];
+        if (!Array.isArray(entries)) continue;
+        for (let i = 0; i < entries.length; i++) {
+            const meta = entryMetadata(entries[i]);
+            if (meta?.owner !== MODULE_NAME) continue;
+            const active = Boolean(!lit && settled && entries[i].world === settings.worldBookName
+                && meta.archiveId === settled.archive.archiveId && meta.cardKey === settled.current.cardKey
+                && String(entries[i].content ?? '').trim());
+            lit ||= active;
+            if (entries[i].constant !== active || entries[i].disable !== !active) {
+                entries[i] = { ...entries[i], constant: active, disable: !active };
+            }
+        }
+    }
+}
+
+function worldBookOption(name = settings.worldBookName) {
+    return [...document.querySelectorAll('#world_info option')].find(item => item.textContent?.trim() === name) ?? null;
+}
+
+// The same change event as a manual global-book selection: it updates Select2,
+// ST's selected_world_info and its saved settings synchronously.
+function mountWorldBookOption(option) {
+    option.selected = true;
+    option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+}
+
+// ST backs up chats but not world books, so the chat keeps a copy of its
+// current memory. A deleted book can then be rebuilt without the model.
+function backupMemory(archive, entry) {
+    const meta = entryMetadata(entry);
+    const content = String(entry?.content ?? '').trim();
+    if (!content || !archive?.archiveId || meta?.archiveId !== archive.archiveId) return false;
+    const backup = { archiveId: meta.archiveId, content, round: meta.round ?? 1, mode: meta.mode ?? 'incremental',
+        coveredFrom: meta.coveredFrom ?? 0, coveredTo: meta.coveredTo ?? -1,
+        sourceEnd: meta.sourceEnd ?? null, sourceDigest: meta.sourceDigest ?? null, createdAt: meta.createdAt ?? null };
+    if (JSON.stringify(backup) === JSON.stringify(archive.memoryBackup)) return false;
+    archive.memoryBackup = backup;
+    return true;
+}
+
+// The whole book is gone. Keep the record of what the summary hid, reset the
+// cursor so later summaries cannot skip the lost floors, and wait for a choice.
+function markMemoryLost(context, archive) {
+    if (archive.memoryLost) return false;
+    rememberSummaryHides(context, archive, null);
+    archive.memoryLost = { round: archive.round, coveredTo: archive.lastSummarizedThrough };
+    reconcileDeletedMemory(archive, null);
+    return true;
+}
+
+// Runs on every send, so it reads only in-memory state and one DOM list.
+function memoryBlockReason(context = getContext()) {
+    const settled = settledArchive(context);
+    // Only a copied archive (a fresh branch) has memory to wait for; a new chat has none.
+    if (!settled) return pendingChatSync && context?.chatMetadata?.[MODULE_NAME]?.archiveId ? '正在准备当前聊天的总结，稍等一下再发送。' : '';
+    const { archive } = settled;
+    if (archive.branch?.pending) return '正在准备本分支的总结，稍等一下再发送。';
+    if (!archive.memoryLost && archive.round > 0) {
+        const option = worldBookOption();
+        if (option && !option.selected) {
+            mountWorldBookOption(option);
+            notify('info', `世界书“${settings.worldBookName}”被取消了全局启用，已重新启用。`, '喵喵大总结', { preventDuplicates: true });
+        } else if (!option && !context.getWorldInfoNames?.()?.includes(settings.worldBookName) && markMemoryLost(context, archive)) {
+            currentSummaryEntry = null;
+            context.saveMetadataDebounced?.();
+            syncActionState();
+        }
+    }
+    return archive.memoryLost ? '大总结世界书被删除了，这个聊天的总结已丢失，旧楼层仍隐藏着。为免模型失忆，已暂停发送：请点这里打开喵喵大总结，选择恢复方式。' : '';
+}
+
+async function restoreMemoryBackup() {
+    if (!settings.enabled || sendLockDepth || archiveEditInProgress) return false;
+    const context = getContext();
+    const archiveInfo = await ensureArchive(context);
+    const backup = archiveInfo?.archive.memoryBackup;
+    if (!archiveInfo?.archive.memoryLost || backup?.archiveId !== archiveInfo.archive.archiveId) return false;
+    archiveEditInProgress = true;
+    lockSending();
+    try {
+        const data = await ensureWorldBook(context);
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，请回到原聊天再恢复。');
+        if (listOwnedEntries(data).some(entry => entryMetadata(entry)?.archiveId === backup.archiveId)) {
+            throw new Error('世界书里已经有这个聊天的总结，请点刷新世界书状态。');
+        }
+        let uid = 0;
+        while (Object.hasOwn(data.entries, uid)) uid += 1;
+        const { archiveId, content, ...range } = backup;
+        const record = { ...range, content, id: `${randomId()}-backup`, operation: 'backup-restore' };
+        const meta = { owner: MODULE_NAME, version: 1, storageVersion: 3, archiveId, cardKey: archiveInfo.cardKey,
+            characterName: archiveInfo.characterName, chatId: archiveInfo.chatId, chatName: archiveInfo.chatName,
+            chatIntegrity: archiveInfo.archive.chatIntegrity, ...range, updatedAt: new Date().toISOString(), records: [record] };
+        data.entries[uid] = buildSummaryEntry(uid, content, meta);
+        const saved = await saveVerifiedBook(context, settings.worldBookName, data,
+            book => book?.entries?.[uid]?.content === content && entryMetadata(book.entries[uid])?.archiveId === archiveId);
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) throw new Error('聊天已切换，总结已写回世界书，回到原聊天后会自动读取。');
+        delete archiveInfo.archive.memoryLost;
+        reconcileArchiveMetadata(archiveInfo.archive, saved.entries[uid]);
+        currentSummaryEntry = saved.entries[uid];
+        await context.saveMetadata?.();
+        await activateWorldBook(context);
+        context.reloadWorldInfoEditor?.(settings.worldBookName);
+        const done = '已从聊天存档恢复总结，可以继续聊天了。';
+        setStatus(done);
+        notify('success', done);
+        return true;
+    } catch (error) {
+        const message = `恢复总结失败：${error.message}`;
+        setStatus(message);
+        notify('warning', message);
+        return false;
+    } finally {
+        archiveEditInProgress = false;
+        unlockSending();
+        syncActionState();
+    }
+}
+
+async function acceptMemoryLoss() {
+    const context = getContext();
+    const archive = settledArchive(context)?.archive;
+    if (!archive?.memoryLost || sendLockDepth) return;
+    if (!window.confirm('不恢复丢失的总结，直接继续聊天？之后的总结只处理还能看到的楼层，被隐藏的原文可以随时在首页恢复。')) return;
+    delete archive.memoryLost;
+    await context.saveMetadata?.();
+    setStatus('已放弃丢失的总结，可以继续聊天。');
+    syncActionState();
+}
+
 let worldBookEditRevision = 0;
 async function onWorldBookUpdated(name) {
     if (!settings.enabled || name !== settings.worldBookName || sendLockDepth) return;
@@ -1574,6 +1721,7 @@ async function onWorldBookUpdated(name) {
             reconcileDeletedMemory(archive, null);
             context.saveMetadataDebounced?.();
         }
+        if (backupMemory(archive, latest)) context.saveMetadataDebounced?.();
         currentSummaryEntry = latest;
         syncActionState();
         if (currentTab === 'directory') await renderDirectory();
@@ -1582,7 +1730,7 @@ async function onWorldBookUpdated(name) {
     }
 }
 
-function buildSummaryEntry(uid, content, meta, active, existingEntry) {
+function buildSummaryEntry(uid, content, meta, existingEntry) {
     return {
         ...existingEntry,
         uid,
@@ -1590,14 +1738,14 @@ function buildSummaryEntry(uid, content, meta, active, existingEntry) {
         keysecondary: [],
         comment: `喵喵大总结 · ${meta.characterName} · ${meta.chatName}`.slice(0, 100),
         content,
-        constant: active,
+        constant: false,
         vectorized: false,
         selective: true,
         selectiveLogic: 0,
         addMemo: false,
         order: 100,
         position: 4,
-        disable: !active,
+        disable: true,
         ignoreBudget: false,
         excludeRecursion: false,
         preventRecursion: true,
@@ -1874,7 +2022,7 @@ function stageContinuation(info, data) {
         characterName: info.characterName, chatId: info.chatId, chatName: info.chatName, chatIntegrity: info.archive.chatIntegrity,
         round: 1, mode: record.mode, createdAt: seed.createdAt, updatedAt: seed.createdAt, coveredFrom: 0, coveredTo: -1,
         sourceEnd: -1, sourceDigest: record.sourceDigest, records: [record] };
-    data.entries[uid] = buildSummaryEntry(uid, seed.content, meta, false);
+    data.entries[uid] = buildSummaryEntry(uid, seed.content, meta);
     return true;
 }
 
@@ -1908,31 +2056,27 @@ async function activateWorldBook(context = getContext()) {
     if (!settings.enabled) return;
     const revision = enabledRevision;
     const name = settings.worldBookName;
-    const findOption = () => [...document.querySelectorAll('#world_info option')]
-        .find(item => item.textContent?.trim() === name);
-
-    // Already mounted is the normal case on every chat switch: no list refresh.
-    let option = findOption();
+    // Already mounted is the normal case: no list refresh.
+    let option = worldBookOption(name);
     if (!option) {
         await context.updateWorldInfoList?.();
         if (!settings.enabled || revision !== enabledRevision) return;
-        option = findOption();
+        option = worldBookOption(name);
     }
     if (!option) throw new Error(`世界书“${name}”已保存，但未出现在全局世界书列表中。请刷新酒馆后重试。`);
     if (option.selected) return;
-    // Use the same change event as a manual global-book selection. This also
-    // updates Select2, ST's selected_world_info and its persisted settings.
-    option.selected = true;
-    option.parentElement.dispatchEvent(new Event('change', { bubbles: true }));
+    mountWorldBookOption(option);
     // Rebuild the options from ST's state to confirm the selection persisted.
     await context.updateWorldInfoList?.();
-    option = findOption();
+    option = worldBookOption(name);
     if (!option?.selected) {
         throw new Error(`世界书“${name}”已创建，但没有成功挂载到全局世界书。请在酒馆顶部的全局世界书列表中手动启用一次。`);
     }
 }
 
-async function setArchiveActivation(archiveId, { reconcileCursor = false, bookData, onChatSwitch = false } = {}) {
+// Summary-time maintenance of the stored entries: legacy cleanup, titles, and
+// every entry stored off (lightCurrentMemory turns this chat's entry on).
+async function prepareArchiveEntries(archiveId, { reconcileCursor = false, bookData } = {}) {
     const context = getContext();
     if (!settings.enabled || !context || !settings.worldBookName) return;
     const revision = enabledRevision;
@@ -1947,10 +2091,7 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
     };
     if (!stillCurrent()) return false;
     let changed = false;
-    // On navigation only maintain the entry that can be injected into this chat.
-    // Unrelated history cleanup can wait until the normal summary path.
-    const entries = listOwnedEntries(data);
-    const maintenanceEntries = onChatSwitch ? entries.filter(entry => entryMetadata(entry)?.archiveId === archiveId) : entries;
+    const maintenanceEntries = listOwnedEntries(data);
     const template = context.powerUserSettings?.reasoning;
     if (template?.prefix && template?.suffix) {
         for (const entry of maintenanceEntries) {
@@ -1982,10 +2123,9 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
         if (latest.comment !== title) { latest.comment = title; changed = true; }
     }
     for (const entry of owned) {
-        const shouldBeActive = Boolean(latest?.content?.trim() && entry.uid === latest.uid);
-        if (entry.constant !== shouldBeActive || entry.disable !== !shouldBeActive || entry.preventRecursion !== true) {
-            entry.constant = shouldBeActive;
-            entry.disable = !shouldBeActive;
+        if (entry.constant !== false || entry.disable !== true || entry.preventRecursion !== true) {
+            entry.constant = false;
+            entry.disable = true;
             entry.preventRecursion = true;
             changed = true;
         }
@@ -2014,7 +2154,8 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
         const current = getCharacterAndChat(context);
         const archive = context.chatMetadata?.[MODULE_NAME];
         if (current && archive?.archiveId === archiveId) {
-            if (reconcileArchiveMetadata(archive, latest, { reviewSource: !onChatSwitch })) await context.saveMetadata?.();
+            const reconciled = reconcileArchiveMetadata(archive, latest);
+            if (backupMemory(archive, latest) || reconciled) await context.saveMetadata?.();
         }
     }
     return true;
@@ -2064,7 +2205,8 @@ function canSummarize(context = getContext(), automatic = false) {
     const pendingHide = !hasWorldBookEdit(currentSummaryEntry) && meta?.archiveId === context?.chatMetadata?.[MODULE_NAME]?.archiveId
         && (meta?.lastOperation?.phase === 'saved' || meta?.lastOperation?.combinedRestorePending) && !meta.lastOperation.messagesRestored;
     return Boolean(settings?.enabled && (!automatic || settings.autoEnabled !== false)
-        && getCharacterAndChat(context) && !context.chatMetadata?.[MODULE_NAME]?.pendingContinuation && settings.prompt?.trim()
+        && getCharacterAndChat(context) && !context.chatMetadata?.[MODULE_NAME]?.pendingContinuation
+        && !context.chatMetadata?.[MODULE_NAME]?.memoryLost && settings.prompt?.trim()
         && (!automatic || (!pendingHide && !context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
             && !summaryJob(context.chatMetadata?.[MODULE_NAME]?.archiveId)
             && !context.chatMetadata?.[MODULE_NAME]?.sourceChanged
@@ -2238,6 +2380,7 @@ async function restoreOrphanedMessages() {
         if (!window.confirm(message)) return false;
         const restored = await applyRecordedVisibility(context, changes, false, check);
         delete archive.summaryHidden;
+        delete archive.memoryLost;
         reconcileDeletedMemory(archive, null);
         currentSummaryEntry = entry ?? null;
         await context.saveMetadata?.();
@@ -2311,8 +2454,8 @@ async function recoverLatestSummary(action) {
                 meta.lastOperation.undoAtLength = context.chat.length;
                 meta.lastOperation.resultDigest = textDigest(target.content);
                 if (combined) meta.lastOperation.combinedRestorePending = Boolean(journal.changes.length && !journal.messagesRestored);
-                target.constant = Boolean(target.content.trim());
-                target.disable = !target.constant;
+                target.constant = false;
+                target.disable = true;
             });
             undoCommitted = true;
             assertSummaryActive();
@@ -2321,6 +2464,7 @@ async function recoverLatestSummary(action) {
                 sourceEnd: journal.previous.sourceEnd, sourceDigest: journal.previous.sourceDigest, round: journal.previous.round, autoTriggerArmed: false,
                 summaryStillOverThreshold: false, undoAtLength: context.chat.length });
             if (archiveInfo.archive.branch) archiveInfo.archive.branch.needsRebuild = journal.previous.branchNeedsRebuild;
+            backupMemory(archiveInfo.archive, saved);
             await context.saveMetadata?.();
             currentSummaryEntry = saved;
             refreshSourceValidity();
@@ -2616,7 +2760,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const initializingBranch = Boolean(archiveInfo.archive.branch?.pending);
         await initializeBranchArchive(context, archiveInfo, initialBook);
         const activationBook = initializingBranch ? await readWorldBookData(context, settings.worldBookName) : initialBook;
-        await setArchiveActivation(archiveInfo.archive.archiveId, { reconcileCursor: true, bookData: activationBook });
+        await prepareArchiveEntries(archiveInfo.archive.archiveId, { reconcileCursor: true, bookData: activationBook });
         assertSummaryActive();
         if (!isSameArchive(getContext(), archiveInfo, context.characterId)) {
             queueArchiveRetry(archiveInfo.archive.archiveId);
@@ -2798,7 +2942,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         const expectedContent = mode === 'incremental' && existingEntry?.content?.trim()
             ? `${existingEntry.content.trim()}\n\n${String(summary).trim()}` : String(summary).trim();
         journal.resultDigest = textDigest(expectedContent);
-        data.entries[uid] = buildSummaryEntry(uid, expectedContent, meta, true, existingEntry);
+        data.entries[uid] = buildSummaryEntry(uid, expectedContent, meta, existingEntry);
         for (const entry of all) {
             if (entry.uid === uid) continue;
             entry.constant = false;
@@ -2839,6 +2983,7 @@ async function runLargeSummary({ manual = false, operation = 'summary', modeOver
         delete currentArchive.undoAtLength;
         if (operation === 'rebuild' && currentArchive.branch) currentArchive.branch.needsRebuild = false;
         currentArchive.worldBookName = settings.worldBookName;
+        backupMemory(currentArchive, persistedEntry);
         await latestContext.saveMetadata?.();
         if (settings.pendingRetries.includes(archiveInfo.archive.archiveId)) {
             settings.pendingRetries = settings.pendingRetries.filter(id => id !== archiveInfo.archive.archiveId);
@@ -3006,12 +3151,18 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
         captureCoverageSources(summaryRequest.coverage, _chat);
         return;
     }
-    if (!sendLockDepth) return;
     // The supported ST interceptor aborts a model generation after slash
     // parsing. Local commands never reach it, and no waiter holds their script.
+    if (sendLockDepth) {
+        abort(true);
+        notify('info', '正在检查上下文或进行大总结，请处理完成后再生成。', '喵喵大总结', { preventDuplicates: true });
+        return;
+    }
+    if (type === 'quiet') return;
+    const blocked = memoryBlockReason();
+    if (!blocked) return;
     abort(true);
-    notify('info', pendingChatSync && !runInProgress && !thresholdCheckInProgress
-        ? '正在同步当前聊天的总结条目，完成后即可发送。' : '正在检查上下文或进行大总结，请处理完成后再生成。', '喵喵大总结', { preventDuplicates: true });
+    notify('warning', blocked, '喵喵大总结', { preventDuplicates: true, timeOut: 10000, onclick: () => floatingPanel?.open() });
 };
 
 async function checkAfterReply(pending) {
@@ -3157,6 +3308,29 @@ function onGenerationEnded() {
     maybeSchedulePending();
 }
 
+// A plain chat switch only reads: the entry is lit per generation, never saved here.
+async function readCurrentMemory(context, archiveInfo, book, { reviewSource = false } = {}) {
+    const { archive } = archiveInfo;
+    if (book && stageContinuation(archiveInfo, book)) {
+        book = await saveVerifiedBook(context, settings.worldBookName, book, saved =>
+            listOwnedEntries(saved).some(entry => entryMetadata(entry)?.archiveId === archive.archiveId));
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
+        const pending = archive.pendingContinuation;
+        delete archive.pendingContinuation;
+        try { await context.saveMetadata(); }
+        catch (error) { archive.pendingContinuation = pending; throw error; }
+    }
+    const entry = listOwnedEntries(book).find(item => entryMetadata(item)?.archiveId === archive.archiveId
+        && entryMetadata(item)?.cardKey === archiveInfo.cardKey) ?? null;
+    let changed = false;
+    if (book) changed = reconcileArchiveMetadata(archive, entry, { reviewSource });
+    else if (archive.round > 0) changed = markMemoryLost(context, archive);
+    // The book came back (re-imported, or restored by hand): its entry wins.
+    if (archive.memoryLost && entry?.content?.trim()) { delete archive.memoryLost; changed = true; }
+    if (backupMemory(archive, entry) || changed) await context.saveMetadata?.();
+    return entry;
+}
+
 async function syncCurrentArchive({ reviewSource = false } = {}) {
     getSettings();
     if (!settings.enabled) return;
@@ -3193,19 +3367,13 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
         archiveInfo = await ensureArchive(context);
     }
     if (!existing && archiveInfo?.archive.pendingContinuation?.bookName === settings.worldBookName) existing = await ensureWorldBook(context);
-    if (existing && stillEnabled() && (!archiveInfo || isSameArchive(getContext(), archiveInfo, context.characterId))) {
-        const carry = stageContinuation(archiveInfo, existing);
-        const activated = await setArchiveActivation(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true, bookData: existing, onChatSwitch: !reviewSource });
-        if (carry && activated && isSameArchive(getContext(), archiveInfo, context.characterId)) {
-            const pending = archiveInfo.archive.pendingContinuation;
-            delete archiveInfo.archive.pendingContinuation;
-            try { await context.saveMetadata(); }
-            catch (error) { archiveInfo.archive.pendingContinuation = pending; throw error; }
-        }
+    if (!stillEnabled()) return;
+    if (archiveInfo && isSameArchive(getContext(), archiveInfo, context.characterId)) {
+        const entry = await readCurrentMemory(context, archiveInfo, existing, { reviewSource });
+        if (isSameArchive(getContext(), archiveInfo, context.characterId)) currentSummaryEntry = entry;
     }
     if (!stillEnabled()) return;
     syncActionState();
-    // prepareWorldBook/activateWorldBook already refreshed the host's file list.
     void updateWorldBookStatus({ refresh: false });
     if (currentTab === 'directory') void renderDirectory();
 }
@@ -3215,9 +3383,9 @@ function scheduleChatSync({ reviewSource = false } = {}) {
     const revision = ++chatSyncRevision;
     const startEnabledRevision = enabledRevision;
     const stillEnabled = () => settings.enabled && startEnabledRevision === enabledRevision && revision === chatSyncRevision;
+    // No send lock: the interceptor only waits while this chat's archive is unsettled.
     pendingChatSync += 1;
-    lockSending();
-    setStatus('正在同步当前聊天的总结条目…');
+    setStatus('正在读取当前聊天的总结…');
     const operation = chatSyncChain.catch(() => {}).then(async () => {
         if (!stillEnabled()) return;
         // An earlier archive may still be finishing a cancelled request. Its
@@ -3233,6 +3401,7 @@ function scheduleChatSync({ reviewSource = false } = {}) {
         setStatus(context.chatMetadata?.[MODULE_NAME]?.pendingContinuation ? '接续总结尚未确认，请在当前聊天重试导入。'
                 : context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
                 ? '本分支的旧总结跨过分叉点或缺少来源信息，请从分支原文重建。'
+                : context.chatMetadata?.[MODULE_NAME]?.memoryLost ? '大总结世界书被删除，这个聊天的总结已丢失，请选择恢复方式。'
                 : current ? (settings.autoEnabled ? '总结条目已同步。' : '自动总结已暂停，可手动总结；已有总结继续注入。') : '请选择角色卡的聊天存档。');
     });
     chatSyncChain = operation.catch(error => {
@@ -3243,7 +3412,6 @@ function scheduleChatSync({ reviewSource = false } = {}) {
         }
     }).finally(() => {
         pendingChatSync -= 1;
-        unlockSending();
     });
     return chatSyncChain;
 }
@@ -3879,6 +4047,8 @@ function syncActionState() {
     const hasMemory = Boolean(entry?.content?.trim());
     const canRestoreHidden = Boolean(settings.enabled && current && !hasMemory && scope.hiddenCount && !job
         && !archive?.pendingContinuation && !archive?.pendingSummarySave);
+    const lost = Boolean(settings.enabled && current && archive?.memoryLost);
+    const canRestoreBackup = lost && archive.memoryBackup?.archiveId === archive.archiveId;
     const needsOriginals = canRestoreHidden && !scope.range;
     const canImport = canImportInto(context);
     const compressReason = !settings.enabled ? '请先启用插件。'
@@ -3892,7 +4062,9 @@ function syncActionState() {
     setUiHidden('.als-compress-reason', !compressReason);
     const controls = {
         '.als-resume': busy || !job || job.invalid || Boolean(archive?.pendingSummarySave),
-        '.als-run': busy || needsRebuild || !scope.range,
+        '.als-run': busy || needsRebuild || !scope.range || lost,
+        '.als-restore-backup': busy || !canRestoreBackup,
+        '.als-accept-loss': busy || !lost,
         '.als-restore-orphaned': busy || !canRestoreHidden,
         '.als-compact': busy || Boolean(job) || !hasMemory || needsRebuild,
         '.als-compress': Boolean(sendLockDepth),
@@ -3952,6 +4124,7 @@ function syncActionState() {
         : activeRun?.operation === 'compress' ? '正在压缩已有总结'
         : activeRun ? '正在整理'
         : stopped ? (job.operation === 'compress' ? '有一轮压缩未完成' : '有一轮总结未完成')
+        : lost && !busy ? '总结丢失，已暂停发送'
         : externalUnavailable && !busy ? '外部线路未就绪' : needsOriginals && !busy ? '旧楼层仍隐藏' : !settings.prompt?.trim() && !busy ? '缺少总结提示词'
         : autoReady ? '自动总结已开启' : autoState.label === '手动模式' ? '仅手动总结' : autoState.label);
     setUiText('.als-chat-title', current?.chatName ?? '请选择一个聊天存档');
@@ -3993,6 +4166,8 @@ function syncActionState() {
     }
     const actionContext = !settings.enabled ? '启用插件后可整理；记录页仍可查看历史。'
         : externalUnavailable ? '外部线路未就绪：需要蓝图预设的副 API 中心。'
+        : lost ? `大总结世界书被删除，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
+            ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
         : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
@@ -4012,7 +4187,9 @@ function syncActionState() {
     setUiHidden('.als-world-book-edit', !edited);
     setUiText('.als-summary-result', summaryResultText(journal));
     setUiText('.als-token-comparison', tokenComparisonText(archive?.lastSummaryTokens, journal));
-    const suggested = archive?.pendingContinuation ? ['.als-book-check', '重试导入总结']
+    const suggested = canRestoreBackup ? ['.als-restore-backup', '从聊天存档恢复总结']
+        : lost && canRestoreHidden ? ['.als-restore-orphaned', '恢复隐藏的原文']
+        : archive?.pendingContinuation ? ['.als-book-check', '重试导入总结']
         : archive?.pendingSummarySave ? ['.als-book-check', '确认上次操作结果']
         : journal?.combinedRestorePending && !journal.messagesRestored ? ['.als-undo-restore', '继续恢复本次原文']
         : job ? ['.als-resume', job.operation === 'compress' ? '继续压缩' : job.result ? '重试保存（不重新生成）' : '继续总结']
@@ -4021,6 +4198,7 @@ function syncActionState() {
         : needsOriginals ? ['.als-restore-orphaned', '恢复隐藏的原文']
         : !scope.range && entry?.content?.trim() ? ['.als-view-current', '查看完整记忆'] : null;
     setUiHidden('.als-restore-orphaned', !canRestoreHidden || suggested?.[0] === '.als-restore-orphaned');
+    setUiHidden('.als-accept-loss', !lost);
     const reading = suggested?.[0] === '.als-view-current' && !activeRun && !archive?.pendingSummarySave;
     const lastRecord = entry ? activeRecords(archiveRecords(entry)).at(-1) : null;
     setUiHidden('.als-scope', !scope.range || Boolean(suggested && !archive?.coverageBlocked));
@@ -4152,7 +4330,7 @@ async function saveSettingsDraft() {
         if (oldBookDeactivated && settings.enabled && enabledRevision === saveEnabledRevision) {
             try {
                 const archiveInfo = await ensureArchive(getContext());
-                await setArchiveActivation(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true });
+                await prepareArchiveEntries(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true });
             } catch (restoreError) {
                 notify('error', `设置未保存，旧总结激活状态尚未恢复：${restoreError.message}。请连接恢复后重新打开当前聊天。`);
             }
@@ -4470,8 +4648,10 @@ async function renderSettings() {
     ui.querySelector('.als-next-action').addEventListener('click', event => {
         if (sendLockDepth) return;
         const target = event.currentTarget.dataset.target;
-        if (['.als-book-check', '.als-rebuild', '.als-retry-hide', '.als-view-current', '.als-undo-restore', '.als-resume', '.als-restore-orphaned'].includes(target)) ui.querySelector(target)?.click();
+        if (['.als-book-check', '.als-rebuild', '.als-retry-hide', '.als-view-current', '.als-undo-restore', '.als-resume', '.als-restore-orphaned', '.als-restore-backup'].includes(target)) ui.querySelector(target)?.click();
     });
+    ui.querySelector('.als-restore-backup').addEventListener('click', () => void restoreMemoryBackup());
+    ui.querySelector('.als-accept-loss').addEventListener('click', () => void acceptMemoryLoss());
     ui.querySelector('.als-restore-orphaned').addEventListener('click', () => void restoreOrphanedMessages().catch(error => {
         const message = `恢复隐藏原文失败：${error.message}`;
         setStatus(message);
@@ -4668,6 +4848,7 @@ function initialize() {
     context.eventSource.on('prompt_template_prepare', onTemplatePreviewContext);
     context.eventSource.on(context.eventTypes.MESSAGE_RECEIVED, onMessageReceived);
     if (context.eventTypes.WORLDINFO_UPDATED) context.eventSource.on(context.eventTypes.WORLDINFO_UPDATED, onWorldBookUpdated);
+    if (context.eventTypes.WORLDINFO_ENTRIES_LOADED) context.eventSource.on(context.eventTypes.WORLDINFO_ENTRIES_LOADED, lightCurrentMemory);
     // Keep the overview current in manual mode, without assembling a prompt or calling a model.
     for (const name of ['MESSAGE_SENT', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']) {
         if (context.eventTypes[name]) context.eventSource.on(context.eventTypes[name], onChatContentChanged);

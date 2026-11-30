@@ -161,7 +161,7 @@
 .als-overview .als-scope { padding-block: 4px; }
 .als-overview :is(.als-primary, .als-cancel):not(:disabled) { display: flex; justify-content: space-between; width: 100%; min-height: 46px; padding-inline: 16px; color: #18221e; background: color-mix(in srgb, var(--als-bookmark) 58%, #dce8dd); border-color: transparent; }
 .als-overview :is(.als-primary, .als-cancel):not(:disabled):hover { background: color-mix(in srgb, var(--als-bookmark) 48%, #dce8dd); }
-.als-overview .als-discard-progress { align-self: flex-start; }
+.als-overview .als-discard-progress, .als-overview .als-accept-loss { align-self: flex-start; }
 .als-memory-result { display: grid; gap: 14px; border-top: 1px solid var(--als-rule); padding-top: 14px; }
 .als-memory-excerpt { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden; overflow-wrap: anywhere; font-size: 16px; line-height: 1.8; }
 .als-memory-links, .als-empty-memory { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; padding-top: 12px; border-top: 1px solid var(--als-rule); }

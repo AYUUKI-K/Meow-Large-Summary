@@ -42,6 +42,14 @@ for (const version of ['1.14.0', '1.15.0', '1.16.0', '1.17.0', '1.18.0', 'tauri-
         assert.match(regex, /export function getRegexedString\(/);
         assert.match(world, /export (?:let|var) world_names/);
         assert.match(extensions, /generate_interceptor/);
+        // 1.8.0 lights the current chat's entry on the loaded lore copy: the event
+        // must fire before the scan drops disabled entries, and the global book
+        // selection must follow #world_info synchronously.
+        const loaded = world.indexOf('eventSource.emit(event_types.WORLDINFO_ENTRIES_LOADED, { globalLore, characterLore, chatLore, personaLore })');
+        assert.ok(loaded > 0 && loaded < world.indexOf('if (entry.disable == true)'), 'entries-loaded precedes the disable filter');
+        assert.match(world, /\$\('#world_info'\)\.on\('mousedown change', async function \(e\) \{(?:(?!await)[\s\S]){0,300}?onWorldInfoChange\('__notSlashCommand__'\);/);
+        assert.match(world, /export function onWorldInfoChange\(args, text\)/);
+        assert.match(world, /selected_world_info = tempWorldInfo;\s*\}\s*saveSettingsDebounced\(\);/);
         if (['1.14.0', '1.15.0', '1.16.0', '1.17.0'].includes(version)) {
             assert.doesNotMatch(context, /getWorldInfoNames:/);
         } else assert.match(context, /getWorldInfoNames:/);

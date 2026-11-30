@@ -173,7 +173,7 @@ test('concurrent creation requests save the book once', async () => {
 test('creates and globally enables the book while preserving other selected books', async () => {
     const f = fixture({ books: { '已有世界书': { entries: {} } }, active: ['已有世界书'] });
     const archive = await f.sandbox.ensureArchive();
-    await f.sandbox.setArchiveActivation(archive.archive.archiveId);
+    await f.sandbox.prepareArchiveEntries(archive.archive.archiveId);
     assert.equal(f.files.has('大总结世界书'), true);
     assert.deepEqual([...f.activeNames].sort(), ['大总结世界书', '已有世界书'].sort());
     assert.equal(f.calls.change, 1);
@@ -185,7 +185,7 @@ test('global creation and activation also work without an open chat', async () =
     const f = fixture();
     f.context.characterId = undefined;
     assert.equal(await f.sandbox.ensureArchive(), null);
-    await f.sandbox.setArchiveActivation(undefined);
+    await f.sandbox.prepareArchiveEntries(undefined);
     assert.equal(f.files.has('大总结世界书'), true);
     assert.equal(f.activeNames.has('大总结世界书'), true);
 });
