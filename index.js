@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.6.2';
+const EXTENSION_VERSION = '1.7.0';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -55,6 +55,7 @@ let selectedSummary = null;
 let promptDrafts = {};
 let currentTab = 'overview';
 let chatSyncRevision = 0;
+let pendingChatSync = 0;
 let chatSyncChain = Promise.resolve();
 let disabledCleanupPending = 0;
 let archiveEditInProgress = false;
@@ -92,6 +93,14 @@ const loadedIncompleteDrafts = new Set();
 const draftSaveTimers = new Map();
 const summaryJobs = new Map();
 const summaryJobStore = createSummaryJobStore();
+let externalRoute = null;
+let externalRouteDisplay = null;
+let externalRouteFailed = false;
+const EXTERNAL_ROUTE_ERROR = '喵，外部线路未就绪（蓝图副 API 中心没载入或没配好），这次没有调用模型。';
+const EXTERNAL_ROUTE_FIELDS = ['chat_completion_source', 'model', 'secret_id', 'custom_url', 'custom_include_headers',
+    'reverse_proxy', 'proxy_password', 'vertexai_region', 'zai_endpoint', 'siliconflow_endpoint', 'minimax_endpoint',
+    'custom_prompt_post_processing', 'max_tokens', 'temperature'];
+const capabilities = Object.freeze(Object.assign(['runManual.template', 'compress', 'inputCap', 'geminiShield', 'externalRoute'], { externalRoute: true }));
 const SETTING_FIELDS = ['enabled', 'autoEnabled', 'streamSummary', 'geminiShieldInput', 'geminiShieldOutput', 'threshold', 'keepRecent', 'worldBookName', 'depth', 'mode', 'promptStyle', 'instructionPosition', 'instructionDepth', 'instructionRole', 'apiMode', 'secondaryUrl', 'secondaryKey', 'secondaryModel', 'secondaryModels', 'inputCap', 'inputCapTokens', 'compressTarget'];
 const INSTRUCTION_POSITIONS = { tail: null, before: 2, after: 0, depth: 1 };
 
@@ -107,23 +116,25 @@ function setStatus(message) {
 function integrationState() {
     const archive = getContext()?.chatMetadata?.[MODULE_NAME];
     const busy = Boolean(runInProgress || thresholdCheckInProgress || sendLockDepth || archiveEditInProgress || disabledCleanupPending || updateInProgress);
-    const paused = Boolean(archive?.summaryStillOverThreshold || archive?.coverageBlocked || archive?.sourceChanged || archive?.branch?.needsRebuild || summaryJob(archive?.archiveId));
+    const routeMissing = settings?.apiMode === 'external' && (!externalRoute || externalRouteFailed);
+    const paused = Boolean(routeMissing || archive?.summaryStillOverThreshold || archive?.coverageBlocked || archive?.sourceChanged || archive?.branch?.needsRebuild || summaryJob(archive?.archiveId));
     return Object.freeze({
         ready: integrationReady, enabled: Boolean(settings?.enabled), autoEnabled: Boolean(settings?.autoEnabled),
         busy, paused, stage: activeRun?.stage ?? null,
         tokens: Number.isFinite(archive?.lastPromptTokens) ? archive.lastPromptTokens : null,
         sourceVersion: EXTENSION_VERSION,
-        capabilities: Object.freeze(['runManual.template', 'compress', 'inputCap', 'geminiShield']),
+        capabilities,
+        externalRoute: Object.freeze({ registered: Boolean(externalRoute), label: externalRouteDisplay?.label ?? externalRoute?.label ?? '' }),
         message: !integrationReady ? '喵喵大总结正在准备' : busy ? taskLabel(activeRun) || '喵喵大总结正在处理'
-            : !settings?.enabled ? '大总结已关闭' : paused ? '自动总结已暂停，请查看大总结面板'
+            : !settings?.enabled ? '大总结已关闭' : routeMissing ? '外部线路未就绪：需要蓝图预设的副 API 中心' : paused ? '自动总结已暂停，请查看大总结面板'
                 : settings.autoEnabled ? '自动总结已开启' : '手动总结已就绪 · 自动触发关闭',
     });
 }
 
-function publishIntegrationState() {
+function publishIntegrationState(force = false) {
     const state = integrationState();
     const serialized = JSON.stringify(state);
-    if (serialized === lastPublicState) return;
+    if (!force && serialized === lastPublicState) return;
     lastPublicState = serialized;
     window.dispatchEvent(new CustomEvent('meow-large-summary-state', { detail: state }));
     // Keep integrations using the original misspelling working.
@@ -131,6 +142,19 @@ function publishIntegrationState() {
 }
 
 export const integration = Object.freeze({
+    setExternalRoute(route) {
+        if (route !== null && (!route || typeof route.id !== 'string' || !route.id.trim()
+            || typeof route.label !== 'string' || !route.label.trim() || typeof route.resolve !== 'function')) {
+            throw new TypeError('外部线路需要非空 id、label 和 resolve 函数。');
+        }
+        externalRoute = route === null ? null : { id: route.id, label: route.label, resolve: route.resolve.bind(route) };
+        externalRouteDisplay = null;
+        externalRouteFailed = false;
+        publishIntegrationState(true);
+        syncExternalRouteUi();
+        syncActionState();
+        return true;
+    },
     getState: integrationState,
     async setEnabled(value) {
         if (typeof value !== 'boolean') throw new TypeError('enabled 必须是布尔值。');
@@ -364,7 +388,10 @@ function blockSendInput(event) {
     if (fromChatInput && command.startsWith('/')) return;
     event.preventDefault();
     event.stopImmediatePropagation();
-    notify('info', !settings.enabled ? '正在停用旧总结条目，完成后就能发送喵。' : '正在检查上下文或进行大总结，保存并隐藏旧楼层后才能继续发送。', '', { preventDuplicates: true });
+    const message = !settings.enabled ? '正在停用旧总结条目，完成后就能发送喵。'
+        : pendingChatSync && !runInProgress && !thresholdCheckInProgress ? '正在同步当前聊天的总结条目，完成后即可发送。'
+            : '正在检查上下文或进行大总结，保存并隐藏旧楼层后才能继续发送。';
+    notify('info', message, '', { preventDuplicates: true });
 }
 
 function installVisibilityCommandHooks() {
@@ -633,13 +660,14 @@ function onMainApiRequest(data) {
         delete data.tools;
         delete data.tool_choice;
         delete data.assistant_prefill;
-        if (summaryRequest.secondary) {
+        if (summaryRequest.secondary || summaryRequest.external) {
             // Set the destination in the owned request object as well as the
             // fetch adapter. A later hook cannot silently fall back to the
             // main provider merely by changing the serialized request body.
-            const secondaryData = buildSecondaryRequest(getContext(), data, summaryRequest.secondary);
+            const routeData = summaryRequest.external ? buildExternalRequest(getContext(), data, summaryRequest.external)
+                : buildSecondaryRequest(getContext(), data, summaryRequest.secondary);
             for (const key of Object.keys(data)) delete data[key];
-            Object.assign(data, secondaryData);
+            Object.assign(data, routeData);
         }
         summaryRequest.sent = true;
         summaryRequest.expectedBody = JSON.stringify(data);
@@ -890,6 +918,64 @@ function buildSecondaryRequest(context, original, config) {
     return payload;
 }
 
+async function resolveExternalRoute() {
+    const route = externalRoute;
+    if (!route) throw new Error(EXTERNAL_ROUTE_ERROR);
+    const signal = activeRun?.controller?.signal;
+    let timer;
+    let abort;
+    try {
+        const interrupted = new Promise((_, reject) => {
+            abort = () => reject(new Error(EXTERNAL_ROUTE_ERROR));
+            timer = setTimeout(abort, 30000);
+            if (signal?.aborted) abort();
+            else signal?.addEventListener('abort', abort, { once: true });
+        });
+        const resolved = await Promise.race([interrupted, Promise.resolve().then(() => route.resolve())]);
+        if (route !== externalRoute || !resolved || typeof resolved.chat_completion_source !== 'string'
+            || !resolved.chat_completion_source.trim() || typeof resolved.model !== 'string' || !resolved.model.trim()) {
+            throw new Error(EXTERNAL_ROUTE_ERROR);
+        }
+        const fields = {};
+        for (const key of EXTERNAL_ROUTE_FIELDS) {
+            if (Object.hasOwn(resolved, key) && resolved[key] != null) fields[key] = structuredClone(resolved[key]);
+        }
+        externalRouteDisplay = { label: typeof resolved.label === 'string' && resolved.label.trim() ? resolved.label : route.label,
+            connection: { chat_completion_source: fields.chat_completion_source, model: fields.model } };
+        externalRouteFailed = false;
+        syncExternalRouteUi();
+        syncActionState();
+        return { route, fields };
+    } catch {
+        if (route === externalRoute && !signal?.aborted) {
+            externalRouteDisplay = null;
+            externalRouteFailed = true;
+            syncExternalRouteUi();
+            syncActionState();
+        }
+        throw new Error(EXTERNAL_ROUTE_ERROR);
+    } finally {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+    }
+}
+
+function buildExternalRequest(context, original, fields) {
+    const messages = Array.isArray(original.messages) ? original.messages
+        : Array.isArray(original.prompt) ? original.prompt
+            : [{ role: 'user', content: original.prompt ?? original.input }];
+    if (!messages.length || messages.some(message => typeof message?.content !== 'string' && !Array.isArray(message?.content))) {
+        throw new Error('喵，酒馆没有组装出可发送给外部线路的提示词。');
+    }
+    const payload = {
+        type: 'quiet', messages: structuredClone(messages), stream: false, n: 1,
+        max_tokens: SECONDARY_MAX_TOKENS, custom_prompt_post_processing: original.custom_prompt_post_processing ?? 'none',
+        user_name: original.user_name ?? context.name1, char_name: original.char_name ?? context.name2,
+    };
+    for (const key of EXTERNAL_ROUTE_FIELDS) if (Object.hasOwn(fields, key)) payload[key] = fields[key];
+    return payload;
+}
+
 async function fetchSecondaryModels({ silent = false } = {}) {
     if (silent && !settings?.enabled) return;
     if (sendLockDepth) return;
@@ -980,16 +1066,20 @@ function scheduleModelFetch() {
 
 function createSummaryCoverage(context) { return createCoveragePlan(context.chat); }
 
-async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {}) {
+async function requestMainApiSummary(context, prompt, { sourceOnly = false, resolvedRoute = null } = {}) {
     if (typeof context.generate !== 'function') throw new Error('当前酒馆缺少后台生成接口。');
     const secondary = settings.apiMode === 'secondary' ? getSecondaryConfig() : null;
+    const route = settings.apiMode === 'external' ? resolvedRoute ?? await resolveExternalRoute() : null;
+    if (route && route.route !== externalRoute) throw new Error(EXTERNAL_ROUTE_ERROR);
+    const external = route?.fields ?? null;
+    const alternate = secondary || external;
     const archiveInfo = await ensureArchive(context);
     assertSummaryActive();
     const request = {
         prompt, position: settings.instructionPosition, archiveInfo, characterId: context.characterId,
         native: true, afterCommands: true, sending: true, sent: false,
         expectedBody: null, rawText: null, cancelled: false,
-        secondary, sourceOnly, coverage: sourceOnly ? null : createSummaryCoverage(context),
+        secondary, external, sourceOnly, coverage: sourceOnly ? null : createSummaryCoverage(context),
     };
     summaryRequest = request;
     const capturePrompt = async (data, dryRun) => {
@@ -1048,6 +1138,11 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
         const url = typeof input === 'string' ? input : input?.url ?? String(input);
         const generationUrl = /\/api\/(?:backends\/[^/]+\/generate|novelai\/generate|horde\/generate)(?:[?#]|$)/.test(url);
         const matches = observing && generationUrl && matchesRequestBody(request.expectedBody, init?.body);
+        if (observing && external && generationUrl && !matches) {
+            if (task && request.coverage) task.coverageBlocked = true;
+            request.error = new Error('外部线路的最终请求与酒馆组装的内容不同，已停止本次总结。请检查会改写模型请求的扩展后重试。');
+            throw request.error;
+        }
         if (observing && secondary && request.expectedBody && !matches && typeof init?.body === 'string'
             && generationUrl
             && init.body.includes(JSON.stringify(request.prompt).slice(1, -1))) {
@@ -1066,12 +1161,14 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
             }
             request.coverage.verified = true;
         }
-        if (matches && (secondary || /\/api\/backends\/chat-completions\/generate(?:[?#]|$)/.test(url))) {
+        if (matches && (alternate || /\/api\/backends\/chat-completions\/generate(?:[?#]|$)/.test(url))) {
             const requestSignals = combineRequestSignals([init.signal, task?.controller?.signal, requestController.signal]);
             try {
                 assertSummaryActive();
                 const original = JSON.parse(init.body);
-                let payload = secondary ? buildSecondaryRequest(context, original, secondary) : { ...original };
+                if (route && route.route !== externalRoute) throw new Error(EXTERNAL_ROUTE_ERROR);
+                let payload = external ? buildExternalRequest(context, original, external)
+                    : secondary ? buildSecondaryRequest(context, original, secondary) : { ...original };
                 let streaming = settings.streamSummary && supportsSummaryStream(payload);
                 payload.stream = Boolean(streaming);
                 payload.n = 1;
@@ -1086,8 +1183,8 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
                 const signal = requestSignals.signal;
                 if (task) task.stream = { enabled: streaming, text: '', chars: 0, thinking: false, startedAt: Date.now() };
                 syncTaskState();
-                response = await originalFetch.call(globalThis, secondary ? '/api/backends/chat-completions/generate' : input, {
-                    ...init, ...(secondary ? { method: 'POST', headers: context.getRequestHeaders() } : {}),
+                response = await originalFetch.call(globalThis, alternate ? '/api/backends/chat-completions/generate' : input, {
+                    ...init, ...(alternate ? { method: 'POST', headers: context.getRequestHeaders() } : {}),
                     body: JSON.stringify(payload), signal,
                 });
                 watchdog.touch();
@@ -1119,7 +1216,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
                     if (raw?.error) throw summaryResponseError(raw.error?.code, body);
                 }
                 if (raw !== undefined) {
-                    const text = typeof context.extractMessageFromData === 'function' && !secondary
+                    const text = typeof context.extractMessageFromData === 'function' && !alternate
                         ? context.extractMessageFromData(raw) : extractSummaryText(raw);
                     request.rawText = typeof text === 'string' ? text : extractSummaryText(raw);
                     request.failure = completionFailure(raw);
@@ -1175,7 +1272,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
         if (request.cancelled || !isSameArchive(getContext(), archiveInfo, context.characterId)) {
             throw new Error('生成期间聊天存档已切换，本次总结已取消。');
         }
-        if (!request.sent) throw new Error(secondary
+        if (!request.sent) throw new Error(external ? '喵，外部线路没有进入酒馆发送流程，请确认酒馆当前主连接可用。' : secondary
             ? '喵，副 API 总结还没进入酒馆发送流程，请先保持酒馆当前主连接可用，再试一次。'
             : '酒馆没有发出大总结请求，请确认主 API 已连接。');
         request.rawText ??= extractSummaryText(response);
@@ -1188,7 +1285,7 @@ async function requestMainApiSummary(context, prompt, { sourceOnly = false } = {
         if (request.failure) {
             throw new Error(`${request.failure}；未覆盖总结，也未隐藏消息。${text ? '可在当前聊天查看和导出未完成结果。' : ''}`);
         }
-        if (!text) throw new Error(`${secondary ? '副' : '主'} API 没有返回可保存的总结正文喵（可能只有推理内容）。旧楼层未隐藏。`);
+        if (!text) throw new Error(`${external ? '外部线路' : secondary ? '副 API' : '主 API'} 没有返回可保存的总结正文喵（可能只有推理内容）。旧楼层未隐藏。`);
         rememberIncompleteDraft(archiveInfo.archive.archiveId, text, '正文已生成，尚未确认写入世界书。');
         return text;
     } catch (error) {
@@ -1231,7 +1328,7 @@ function getSettings() {
     if (typeof settings.streamSummary !== 'boolean') settings.streamSummary = true;
     if (typeof settings.geminiShieldInput !== 'boolean') settings.geminiShieldInput = DEFAULT_SETTINGS.geminiShieldInput;
     if (typeof settings.geminiShieldOutput !== 'boolean') settings.geminiShieldOutput = DEFAULT_SETTINGS.geminiShieldOutput;
-    if (!['main', 'secondary'].includes(settings.apiMode)) settings.apiMode = 'main';
+    if (!['main', 'secondary', 'external'].includes(settings.apiMode)) settings.apiMode = 'main';
     for (const key of ['secondaryUrl', 'secondaryKey', 'secondaryModel']) {
         if (typeof settings[key] !== 'string') settings[key] = '';
     }
@@ -1744,7 +1841,7 @@ async function carrySummary(entry, { intoCurrent = false } = {}) {
         archiveEditInProgress = false;
         unlockSending();
     }
-    if (intoCurrent && stillHere()) await scheduleChatSync({ checkThreshold: false });
+    if (intoCurrent && stillHere()) await scheduleChatSync();
     else await chatSyncChain;
     if (getCharacterAndChat()?.chatId === chatName && getCharacterAndChat()?.cardKey === source.cardKey) {
         if (entryMetadata(currentSummaryEntry)?.archiveId === archiveId && !getContext().chatMetadata?.[MODULE_NAME]?.pendingContinuation) {
@@ -1826,7 +1923,7 @@ async function activateWorldBook(context = getContext()) {
     }
 }
 
-async function setArchiveActivation(archiveId, { reconcileCursor = false, bookData } = {}) {
+async function setArchiveActivation(archiveId, { reconcileCursor = false, bookData, onChatSwitch = false } = {}) {
     const context = getContext();
     if (!settings.enabled || !context || !settings.worldBookName) return;
     const revision = enabledRevision;
@@ -1841,9 +1938,13 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
     };
     if (!stillCurrent()) return false;
     let changed = false;
+    // On navigation only maintain the entry that can be injected into this chat.
+    // Unrelated history cleanup can wait until the normal summary path.
+    const entries = listOwnedEntries(data);
+    const maintenanceEntries = onChatSwitch ? entries.filter(entry => entryMetadata(entry)?.archiveId === archiveId) : entries;
     const template = context.powerUserSettings?.reasoning;
     if (template?.prefix && template?.suffix) {
-        for (const entry of listOwnedEntries(data)) {
+        for (const entry of maintenanceEntries) {
             for (const target of [entry, ...(entryMetadata(entry)?.records ?? [])]) {
                 if (typeof target.content !== 'string' || !target.content.includes(template.prefix)
                     || !target.content.includes(template.suffix)) continue;
@@ -1854,7 +1955,7 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
         }
     }
     const archiveGroups = new Map();
-    for (const entry of listOwnedEntries(data)) {
+    for (const entry of maintenanceEntries) {
         const id = entryMetadata(entry)?.archiveId;
         if (!archiveGroups.has(id)) archiveGroups.set(id, []);
         archiveGroups.get(id).push(entry);
@@ -1904,22 +2005,27 @@ async function setArchiveActivation(archiveId, { reconcileCursor = false, bookDa
         const current = getCharacterAndChat(context);
         const archive = context.chatMetadata?.[MODULE_NAME];
         if (current && archive?.archiveId === archiveId) {
-            if (reconcileArchiveMetadata(archive, latest)) await context.saveMetadata?.();
+            if (reconcileArchiveMetadata(archive, latest, { reviewSource: !onChatSwitch })) await context.saveMetadata?.();
         }
     }
     return true;
 }
 
-function reconcileArchiveMetadata(archive, entry) {
+function reconcileArchiveMetadata(archive, entry, { reviewSource = true } = {}) {
     const before = JSON.stringify(archive);
     delete archive.pendingSummarySave;
     const meta = entryMetadata(entry);
     if (meta?.lastOperation?.jobId && summaryJob(archive.archiveId)?.id === meta.lastOperation.jobId) {
         clearSummaryJob(archive.archiveId, { committed: true });
     }
+    const sameSource = archive.sourceEnd === (meta?.sourceEnd ?? null) && archive.sourceDigest === (meta?.sourceDigest ?? null);
     Object.assign(archive, { lastSummarizedThrough: meta?.coveredTo ?? -1,
         round: meta?.round ?? 0, sourceEnd: meta?.sourceEnd ?? null, sourceDigest: meta?.sourceDigest ?? null });
-    updateSourceReview(archive, getContext()?.chat ?? []);
+    if (reviewSource) updateSourceReview(archive, getContext()?.chat ?? []);
+    else if (!archive.sourceDigest || !sameSource) {
+        delete archive.sourceChanged;
+        delete archive.sourceChangeAcknowledgement;
+    }
     const operation = meta?.lastOperation;
     if (operation?.phase === 'undone') {
         archive.undoAtLength = operation.undoAtLength;
@@ -2338,9 +2444,18 @@ function compressTask(target, extra = '') {
 
 async function generateResumableSummary(context, { archiveId, sourceChat, sourceEnd, sourceDigest, beforeEntry,
     beforeRevision, operation, mode, modeOverride, prompt, template, combineNewSegments, checkpoint, keepRecent, hideEnd, compressTarget = null, promptOverride = null }) {
-    const signature = textDigest(JSON.stringify([sourceDigest, sourceChat.map(message => Boolean(message?.is_system)),
+    const resolvedRoute = settings.apiMode === 'external' ? await resolveExternalRoute() : null;
+    assertSummaryActive();
+    const signatureParts = [sourceDigest, sourceChat.map(message => Boolean(message?.is_system)),
         beforeRevision, operation, mode, prompt, keepRecent, compressTarget, settings.inputCap, settings.inputCapTokens, settings.apiMode, settings.secondaryUrl, settings.secondaryModel,
-        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, settings.worldBookName, summaryConnectionSignature(context)]));
+        settings.instructionPosition, settings.instructionDepth, settings.instructionRole, settings.worldBookName, summaryConnectionSignature(context)];
+    if (resolvedRoute) {
+        const { route, fields } = resolvedRoute;
+        signatureParts.push(route.id, fields.chat_completion_source, fields.model, fields.custom_url, fields.reverse_proxy,
+            fields.vertexai_region, fields.zai_endpoint, fields.siliconflow_endpoint, fields.minimax_endpoint,
+            fields.custom_prompt_post_processing, fields.max_tokens, fields.temperature);
+    }
+    const signature = textDigest(JSON.stringify(signatureParts));
     let job = summaryJob(archiveId);
     if (job && (job.invalid || job.signature !== signature)) {
         throw new Error('原文、总结或运行设置已改变，不能直接沿用旧进度。请先放弃进度，再重新总结。');
@@ -2379,11 +2494,11 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
     let summary = await generateSummaryJob({ job, sources, background: MERGE_ONLY.has(operation) ? '' : background,
         merge: mode === 'merged', combineNewSegments, promptFor, count, budget, check, save: saveSummaryJob,
         progress: part => { activeRun.part = part; activeRun.stream = null; syncTaskState(); },
-        generate: text => requestMainApiSummary(context, text, { sourceOnly: true }),
+        generate: text => requestMainApiSummary(context, text, { sourceOnly: true, resolvedRoute }),
         // Appended messages after a stop belong to the next task. The resumed
         // task uses its original source range, rather than the live full prompt.
         nativeGenerate: job.segmented || context.chat.length !== sourceChat.length ? null
-            : () => requestMainApiSummary(context, prompt, { sourceOnly: operation !== 'summary' }),
+            : () => requestMainApiSummary(context, prompt, { sourceOnly: operation !== 'summary', resolvedRoute }),
     });
     if (operation === 'compress') {
         let measurement = await countSummaryTokens(context, summary);
@@ -2396,7 +2511,7 @@ async function generateResumableSummary(context, { archiveId, sourceChat, source
             activeRun.part = `压缩第 ${round}/${COMPRESS_ROUNDS} 轮`;
             activeRun.stream = null;
             syncTaskState();
-            const text = String(await requestMainApiSummary(context, roundPrompt, { sourceOnly: true })).trim();
+            const text = String(await requestMainApiSummary(context, roundPrompt, { sourceOnly: true, resolvedRoute })).trim();
             check();
             if (!text) break;
             summary = text;
@@ -2886,7 +3001,8 @@ globalThis.meowLargeSummaryGenerationInterceptor = (_chat, _contextSize, abort, 
     // The supported ST interceptor aborts a model generation after slash
     // parsing. Local commands never reach it, and no waiter holds their script.
     abort(true);
-    notify('info', '正在检查上下文或进行大总结，请处理完成后再生成。', '喵喵大总结', { preventDuplicates: true });
+    notify('info', pendingChatSync && !runInProgress && !thresholdCheckInProgress
+        ? '正在同步当前聊天的总结条目，完成后即可发送。' : '正在检查上下文或进行大总结，请处理完成后再生成。', '喵喵大总结', { preventDuplicates: true });
 };
 
 async function checkAfterReply(pending) {
@@ -2918,7 +3034,7 @@ async function checkAfterReply(pending) {
         archiveInfo.archive.lastPromptTokens = count;
         await renderNativeTokenCounter(context);
         if (!stillEnabled()) return;
-        setStatus(`${pending.onOpen ? '当前存档' : '本轮回复后'}上下文：${count.toLocaleString()} / ${threshold.toLocaleString()} token`);
+        setStatus(`本轮回复后上下文：${count.toLocaleString()} / ${threshold.toLocaleString()} token`);
         if (count < threshold) {
             archiveInfo.archive.autoTriggerArmed = true;
             archiveInfo.archive.summaryStillOverThreshold = false;
@@ -2929,7 +3045,7 @@ async function checkAfterReply(pending) {
             setStatus(`喵，本档总结后仍超阈值，已暂停连续自动总结。当前 ${count.toLocaleString()} / ${threshold.toLocaleString()} token，请先调整设置或手动处理。`);
             return;
         }
-        if ((archiveInfo.archive.autoTriggerArmed === false && !pending.onOpen)
+        if (archiveInfo.archive.autoTriggerArmed === false
             || !eligibleUncoveredRange(context, archiveInfo, false)) {
             syncActionState();
             return;
@@ -3032,7 +3148,7 @@ function onGenerationEnded() {
     maybeSchedulePending();
 }
 
-async function syncCurrentArchive() {
+async function syncCurrentArchive({ reviewSource = false } = {}) {
     getSettings();
     if (!settings.enabled) return;
     currentSummaryEntry = null;
@@ -3067,7 +3183,7 @@ async function syncCurrentArchive() {
     if (!existing && archiveInfo?.archive.pendingContinuation?.bookName === settings.worldBookName) existing = await ensureWorldBook(context);
     if (existing && stillEnabled() && (!archiveInfo || isSameArchive(getContext(), archiveInfo, context.characterId))) {
         const carry = stageContinuation(archiveInfo, existing);
-        const activated = await setArchiveActivation(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true, bookData: existing });
+        const activated = await setArchiveActivation(archiveInfo?.archive.archiveId ?? null, { reconcileCursor: true, bookData: existing, onChatSwitch: !reviewSource });
         if (carry && activated && isSameArchive(getContext(), archiveInfo, context.characterId)) {
             const pending = archiveInfo.archive.pendingContinuation;
             delete archiveInfo.archive.pendingContinuation;
@@ -3082,14 +3198,14 @@ async function syncCurrentArchive() {
     if (currentTab === 'directory') void renderDirectory();
 }
 
-function scheduleChatSync({ checkThreshold = true } = {}) {
+function scheduleChatSync({ reviewSource = false } = {}) {
     if (!settings?.enabled) return Promise.resolve();
     const revision = ++chatSyncRevision;
     const startEnabledRevision = enabledRevision;
     const stillEnabled = () => settings.enabled && startEnabledRevision === enabledRevision && revision === chatSyncRevision;
-    const startVisibilityRevision = manualVisibilityRevision;
+    pendingChatSync += 1;
     lockSending();
-    setStatus('正在切换总结条目并检查当前存档…');
+    setStatus('正在同步当前聊天的总结条目…');
     const operation = chatSyncChain.catch(() => {}).then(async () => {
         if (!stillEnabled()) return;
         // An earlier archive may still be finishing a cancelled request. Its
@@ -3098,18 +3214,14 @@ function scheduleChatSync({ checkThreshold = true } = {}) {
             await new Promise(resolve => setTimeout(resolve, 80));
             if (!stillEnabled()) return;
         }
-        await syncCurrentArchive();
+        await syncCurrentArchive({ reviewSource });
         if (!stillEnabled()) return;
         const context = getContext();
         const current = getCharacterAndChat(context);
-        if (checkThreshold && manualVisibilityRevision === startVisibilityRevision && current && canSummarize(context, true)) {
-            await checkAfterReply({ chatId: current.chatId, characterId: context.characterId, onOpen: true, locked: false });
-        } else {
-            setStatus(context.chatMetadata?.[MODULE_NAME]?.pendingContinuation ? '接续总结尚未确认，请在当前聊天重试导入。'
+        setStatus(context.chatMetadata?.[MODULE_NAME]?.pendingContinuation ? '接续总结尚未确认，请在当前聊天重试导入。'
                 : context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
                 ? '本分支的旧总结跨过分叉点或缺少来源信息，请从分支原文重建。'
                 : current ? (settings.autoEnabled ? '总结条目已同步。' : '自动总结已暂停，可手动总结；已有总结继续注入。') : '请选择角色卡的聊天存档。');
-        }
     });
     chatSyncChain = operation.catch(error => {
         if (stillEnabled()) {
@@ -3117,7 +3229,10 @@ function scheduleChatSync({ checkThreshold = true } = {}) {
             setStatus(`存档同步失败：${error.message}`);
             notify('error', `大总结存档同步失败：${error.message}`);
         }
-    }).finally(unlockSending);
+    }).finally(() => {
+        pendingChatSync -= 1;
+        unlockSending();
+    });
     return chatSyncChain;
 }
 
@@ -3617,7 +3732,18 @@ function syncSettingsState() {
     setUiHidden('.als-input-cap-tokens-field', settingsDraft.inputCap !== 'custom');
     const secondary = ui.querySelector('.als-secondary-settings');
     if (secondary) secondary.hidden = settingsDraft.apiMode !== 'secondary';
+    syncExternalRouteUi();
     syncOperationalControls();
+}
+
+function syncExternalRouteUi() {
+    const option = ui?.querySelector('.als-external-option');
+    if (option) {
+        option.disabled = !externalRoute;
+        option.textContent = externalRoute ? `外部线路 · ${externalRoute.label}` : '外部线路（未就绪）';
+    }
+    setUiText('.als-external-status', externalRoute && !externalRouteFailed
+        ? `外部线路已注册：${externalRoute.label}` : '外部线路未就绪：需要蓝图预设的副 API 中心');
 }
 
 function syncOperationalControls() {
@@ -3657,8 +3783,11 @@ function refreshSourceValidity() {
     if (updateSourceReview(archive, context.chat)) context.saveMetadataDebounced?.();
 }
 
-function onChatContentChanged() {
-    refreshSourceValidity();
+function onChatContentChanged(messageIndex) {
+    const archive = getContext()?.chatMetadata?.[MODULE_NAME];
+    if (archive?.sourceDigest && (!Number.isInteger(messageIndex) || !Number.isInteger(archive.sourceEnd) || messageIndex <= archive.sourceEnd)) {
+        refreshSourceValidity();
+    }
     syncActionState();
 }
 
@@ -3801,7 +3930,8 @@ function syncActionState() {
         hasWork: Boolean(scope.range), chatLength: context?.chat?.length ?? 0 });
     const stopped = Boolean(job && !busy);
     const autoRunning = Boolean(activeRun?.automatic && !activeRun.cancelled);
-    const autoReady = Boolean(autoState.active && !stopped && !activeRun && !needsOriginals);
+    const externalUnavailable = settings.apiMode === 'external' && (!externalRoute || externalRouteFailed);
+    const autoReady = Boolean(autoState.active && !stopped && !activeRun && !needsOriginals && !externalUnavailable);
     const statusHeading = ui.querySelector('.als-state-heading');
     if (statusHeading) statusHeading.dataset.autoActive = String(autoRunning || autoReady);
     setUiText('.als-state-badge', activeRun?.cancelled ? '正在停止'
@@ -3810,7 +3940,7 @@ function syncActionState() {
         : activeRun?.operation === 'compress' ? '正在压缩已有总结'
         : activeRun ? '正在整理'
         : stopped ? (job.operation === 'compress' ? '有一轮压缩未完成' : '有一轮总结未完成')
-        : needsOriginals && !busy ? '旧楼层仍隐藏' : !settings.prompt?.trim() && !busy ? '缺少总结提示词'
+        : externalUnavailable && !busy ? '外部线路未就绪' : needsOriginals && !busy ? '旧楼层仍隐藏' : !settings.prompt?.trim() && !busy ? '缺少总结提示词'
         : autoReady ? '自动总结已开启' : autoState.label === '手动模式' ? '仅手动总结' : autoState.label);
     setUiText('.als-chat-title', current?.chatName ?? '请选择一个聊天存档');
     setUiText('.als-chat-detail', current ? `${current.characterName} · ${total} 条消息 · ${entry ? archiveRecords(entry).length : 0} 次总结记录` : '打开单人聊天后即可整理与保存记忆。');
@@ -3833,11 +3963,11 @@ function syncActionState() {
     const mainProvider = context?.mainApi === 'openai' ? context.chatCompletionSettings?.chat_completion_source
         : context?.mainApi === 'textgenerationwebui' ? context.textCompletionSettings?.type : context?.mainApi;
     const mainLabel = { custom: '自定义连接', openai: 'OpenAI', claude: 'Claude', openrouter: 'OpenRouter' }[mainProvider] ?? mainProvider;
-    setUiText('.als-runtime-api', settings.apiMode === 'secondary'
+    setUiText('.als-runtime-api', settings.apiMode === 'external' ? `外部线路 · ${externalRouteDisplay?.label ?? externalRoute?.label ?? '未就绪'}` : settings.apiMode === 'secondary'
         ? `副 API · ${settings.secondaryModel || 'OpenAI 兼容接口'}` : mainLabel ? `主 API · ${mainLabel}` : '主 API · 跟随酒馆连接');
     const shieldGroup = ui.querySelector('.als-gemini-home');
     if (shieldGroup) {
-        const connection = settings.apiMode === 'secondary' ? { chat_completion_source: 'custom', model: settings.secondaryModel }
+        const connection = settings.apiMode === 'external' ? externalRouteDisplay?.connection : settings.apiMode === 'secondary' ? { chat_completion_source: 'custom', model: settings.secondaryModel }
             : context?.mainApi === 'openai' && context.chatCompletionSettings
                 ? { chat_completion_source: mainProvider, model: getChatModel?.(context.chatCompletionSettings) } : null;
         const supported = isGeminiTarget(connection);
@@ -3850,6 +3980,7 @@ function syncActionState() {
         setUiText('.als-gemini-state', settings.geminiShieldInput === null ? '随模型默认 · Gemini 4 默认开启' : '已保存手动选择');
     }
     const actionContext = !settings.enabled ? '启用插件后可整理；记录页仍可查看历史。'
+        : externalUnavailable ? '外部线路未就绪：需要蓝图预设的副 API 中心。'
         : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
         : journal?.combinedRestorePending && !journal.messagesRestored ? '总结已撤销，原文尚未全部恢复。继续恢复不会再次撤销或重新生成。'
@@ -4454,7 +4585,7 @@ async function renderSettings() {
     for (const [selector, action] of [['.als-retry-hide', 'retry'], ['.als-restore', 'restore'], ['.als-undo', 'undo'], ['.als-undo-restore', 'undo-restore']]) {
         ui.querySelector(selector).addEventListener('click', () => void recoverLatestSummary(action));
     }
-    ui.querySelector('.als-book-check').addEventListener('click', () => void scheduleChatSync({ checkThreshold: false }));
+    ui.querySelector('.als-book-check').addEventListener('click', () => void scheduleChatSync({ reviewSource: true }));
     for (const selector of ['.als-directory-search', '.als-card-filter']) {
         ui.querySelector(selector).addEventListener(selector.includes('search') ? 'input' : 'change', () => {
             directoryPage = 0;
@@ -4525,9 +4656,11 @@ function initialize() {
     context.eventSource.on(context.eventTypes.MESSAGE_RECEIVED, onMessageReceived);
     if (context.eventTypes.WORLDINFO_UPDATED) context.eventSource.on(context.eventTypes.WORLDINFO_UPDATED, onWorldBookUpdated);
     // Keep the overview current in manual mode, without assembling a prompt or calling a model.
-    for (const name of ['MESSAGE_SENT', 'MESSAGE_DELETED', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']) {
+    for (const name of ['MESSAGE_SENT', 'MESSAGE_UPDATED', 'MESSAGE_SWIPED']) {
         if (context.eventTypes[name]) context.eventSource.on(context.eventTypes[name], onChatContentChanged);
     }
+    // DELETED reports the new length, not the removed message index.
+    if (context.eventTypes.MESSAGE_DELETED) context.eventSource.on(context.eventTypes.MESSAGE_DELETED, () => onChatContentChanged());
     for (const name of ['MAIN_API_CHANGED', 'CHATCOMPLETION_MODEL_CHANGED', 'CHATCOMPLETION_SOURCE_CHANGED', 'PRESET_CHANGED', 'SETTINGS_UPDATED']) {
         if (context.eventTypes[name]) context.eventSource.on(context.eventTypes[name], refreshBudgetWarning);
     }

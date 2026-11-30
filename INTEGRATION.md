@@ -15,7 +15,7 @@ cache-busted URL: the installed extension owns initialization.
 
 `getState()` returns a frozen snapshot: `ready`, `enabled`, `autoEnabled`, `busy`,
 `paused`, `stage`, `tokens`, `sourceVersion`, `capabilities` (1.6.0: `runManual.template`,
-`compress`, `inputCap`; absent in older versions), and a short `message`. It contains no
+`compress`, `inputCap`; absent in older versions), `externalRoute` (1.7.0, described below), and a short `message`. It contains no
 settings object, credentials, chat identity, prompt or summary text. The event
 `detail` has the same shape. `tokens: null` means no reliable count is available.
 
@@ -45,6 +45,59 @@ Actions return `false` when not ready, disabled or busy, or when the native acti
 does not complete successfully. Invalid mode/operation/type throws `TypeError`.
 All summary checks, locking, save verification and hiding remain in the native
 engine. Rebuild, deletion and recovery continue through the original panel.
+
+## External route (1.7.0)
+
+`setExternalRoute(route | null)` registers an optional model connection for the
+user-selected `external` API mode. `route` is `{ id: string, label: string,
+resolve: async () => RouteFields }`. A registration replaces the previous one;
+`null` unregisters it. Invalid arguments throw `TypeError`. Successful calls
+return `true` and emit `meow-large-summary-state`, even if the label is unchanged.
+The registration is memory-only; register again on each page load. It never
+changes the user's selected API mode or saves credentials in extension settings.
+
+`RouteFields` accepts the following fields, using the same formats as SillyTavern's
+chat-completions backend (other fields are ignored):
+
+- Required: `chat_completion_source`, `model` (nonempty strings).
+- Optional: `secret_id`, `custom_url`, `custom_include_headers`, `reverse_proxy`,
+  `proxy_password`, `vertexai_region`, `zai_endpoint`, `siliconflow_endpoint`,
+  `minimax_endpoint`, `custom_prompt_post_processing`, `max_tokens`, `temperature`.
+- Optional `label` is display text for the resolved connection, never sent to the backend.
+  Supply a label that contains no credentials.
+
+The resolver runs when a summary is generated, and its result is pinned for
+that run, including its segments. A resumed task resolves the current route
+again and verifies the connection's identity/model before reusing its progress.
+Only the whitelisted connection fields are accepted. Messages are assembled by
+Tavern; `type`, `n`, and streaming remain under the extension's control. If absent,
+`max_tokens` defaults to 65536 and `custom_prompt_post_processing` inherits the
+assembled request. The backend reads `secret_id` using its normal secrets store.
+The source coverage, stream handling, model-specific options, watchdog, worldbook
+write verification and hiding are all handled by the existing summary engine.
+
+The user can select **External route** in API settings after a route is registered.
+If a saved external route is unregistered, fails to resolve or returns invalid
+required fields, the summary stops with an error before contacting a model. The
+saved mode remains `external`; there is no fallback to main or secondary.
+
+`getState().capabilities.externalRoute === true` is the feature check. The existing
+capabilities list also contains `externalRoute`. `getState().externalRoute` reports
+only `{ registered: boolean, label: string }`. No resolved connection fields are
+included in state or its events. Older versions have no `setExternalRoute` method.
+
+```js
+const api = window.MeowLargeSummary;
+if (api?.getState()?.capabilities?.externalRoute) {
+    api.setExternalRoute({
+        id: 'blueprint-subapi',
+        label: '蓝图副 API',
+        resolve: () => window.BlueprintSubApi.routeFields(),
+    });
+}
+// When the integration unloads:
+// api.setExternalRoute(null);
+```
 
 ## Embedding
 

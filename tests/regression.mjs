@@ -1865,9 +1865,12 @@ test('invalid or unconfirmed secondary settings do not replace the saved API sel
     assert.equal(f.api.state().sendLockDepth, 0);
 });
 
-for (const mainApi of ['openai', 'kobold']) {
-    test(`secondary summary routes only the exact native quiet request; ${mainApi} environment and cleanup are preserved`, async () => {
-        const f = await fixture({ apiMode: 'secondary', secondaryUrl: 'https://secondary.test/v1', secondaryKey: 'mock-key', secondaryModel: 'selected-model' });
+for (const apiMode of ['secondary', 'external']) for (const mainApi of ['openai', 'kobold']) {
+    test(`${apiMode} summary routes only the exact native quiet request; ${mainApi} environment and cleanup are preserved`, async () => {
+        const f = await fixture({ apiMode, secondaryUrl: 'https://secondary.test/v1', secondaryKey: 'mock-key', secondaryModel: 'selected-model' });
+        if (apiMode === 'external') f.sandbox.window.MeowLargeSummary.setExternalRoute({ id: 'test', label: 'test', resolve: async () => ({
+            chat_completion_source: 'custom', model: 'selected-model', custom_url: 'https://secondary.test/v1',
+        }) });
         f.prepareSummary({ nativeRequest: true });
         f.context.mainApi = mainApi;
         const realFetch = f.sandbox.fetch;
@@ -1883,6 +1886,7 @@ for (const mainApi of ['openai', 'kobold']) {
                 assert.equal(payload.model, 'selected-model');
                 assert.equal(payload.custom_url, 'https://secondary.test/v1');
                 assert.equal(payload.stream, true);
+                assert.equal(payload.max_tokens, 65536);
                 assert.equal(init.signal.aborted, false);
                 const prompt = payload.messages.map(message => message.content).join('\n');
                 assert.ok(prompt.includes(f.api.state().settings.prompt));
@@ -1919,6 +1923,178 @@ for (const mainApi of ['openai', 'kobold']) {
         assert.equal(f.api.state().sendLockDepth, 0);
     });
 }
+
+test('external route registration is transient, validates the contract and publishes state changes without credentials', async () => {
+    const f = await fixture({ apiMode: 'external' });
+    const api = f.sandbox.window.MeowLargeSummary;
+    assert.equal(api.getState().capabilities.externalRoute, true);
+    assert.equal(api.getState().capabilities.includes('compress'), true);
+    assert.equal(api.getState().externalRoute.registered, false);
+    assert.match(api.getState().message, /未就绪|准备/);
+    for (const bad of [undefined, {}, { id: '', label: 'x', resolve() {} }, { id: 'a', label: 'x', resolve: 1 }]) {
+        assert.throws(() => api.setExternalRoute(bad), { name: 'TypeError' });
+    }
+    const route = { id: 'one', label: '蓝图副 API', resolve: async () => ({chat_completion_source:'custom', model:'one', secret_id:'test-only-secret'}) };
+    const count = () => f.integrationEvents.filter(event => event.type === 'meow-large-summary-state').length;
+    let before = count();
+    assert.equal(api.setExternalRoute(route), true);
+    assert.equal(count(), before + 1);
+    assert.equal(api.getState().externalRoute.label, '蓝图副 API');
+    before = count();
+    assert.equal(api.setExternalRoute({ ...route, id: 'two' }), true);
+    assert.equal(count(), before + 1);
+    assert.equal(JSON.stringify(api.getState()).includes('test-only-secret'), false);
+    assert.equal(f.api.state().settings.apiMode, 'external');
+    before = count();
+    assert.equal(api.setExternalRoute(null), true);
+    assert.equal(count(), before + 1);
+    assert.equal(api.getState().externalRoute.registered, false);
+    assert.equal(f.api.state().settings.apiMode, 'external');
+});
+
+for (const [source, operation] of [['custom','manual'], ['custom','automatic'], ['custom','compress'], ['makersuite','manual']]) {
+    test(`external ${source} ${operation} routes the verified host prompt and saves through the existing pipeline`, async () => {
+        const f = await fixture({ apiMode: 'external', streamSummary: true });
+        if (operation === 'compress') {
+            f.api.evaluate('__fixtures.nativeSummaryRequest = requestMainApiSummary;');
+            f.prepareSummary();
+            f.api.evaluate('settings.apiMode = "main"');
+            assert.equal(await f.api.runLargeSummary({ manual: true }), true);
+            f.api.evaluate('settings.apiMode = "external"');
+        }
+        f.prepareSummary({ nativeRequest: true, coverage: true });
+        // prepareSummary's non-native adapter may have replaced the function in the compression setup.
+        if (operation === 'compress') f.api.evaluate('requestMainApiSummary = __fixtures.nativeSummaryRequest');
+        const fields = source === 'custom' ? { chat_completion_source: source, model: 'external-model', custom_url:'https://external.test/v1', custom_include_headers:'{"Authorization":"Bearer fixture"}' }
+            : { chat_completion_source: source, model: 'gemini-4-fixture', secret_id:'fixture-secret-id' };
+        let resolutions = 0, calls = 0;
+        f.sandbox.window.MeowLargeSummary.setExternalRoute({ id:'blueprint-subapi', label:'蓝图副 API', resolve: async () => {
+            resolutions++;
+            return {...fields, label:'线路测试', temperature:0.2, max_tokens:2048, n:5, messages:[{role:'user',content:'untrusted route prompt'}], injected:'not-allowed'};
+        } });
+        const baseFetch = f.sandbox.fetch;
+        f.sandbox.fetch = async (url, init) => {
+            if (!url.includes('/generate')) return baseFetch(url, init);
+            calls++;
+            assert.equal(url, '/api/backends/chat-completions/generate');
+            const payload = JSON.parse(init.body);
+            for (const [key, value] of Object.entries(fields)) assert.equal(payload[key], value);
+            assert.equal(payload.temperature, 0.2);
+            assert.equal(payload.max_tokens, 2048);
+            assert.equal(payload.n, 1);
+            assert.equal(payload.injected, undefined);
+            assert.notEqual(payload.secret_id, 'main-secret');
+            assert.ok(!init.body.includes('untrusted route prompt'));
+            assert.equal(payload.custom_prompt_post_processing, source === 'makersuite' ? 'strict_tools' : 'strict');
+            assert.ok(payload.messages.length);
+            assert.equal(payload.stream, true);
+            if (source === 'makersuite') assert.ok(payload.tools?.length, 'the existing model-specific request flow still applies');
+            if (source === 'custom' && operation === 'manual') {
+                const chunk = { choices: [{ delta: {content:'完整的外部线路记忆'}, finish_reason: 'stop' }] };
+                return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, {headers:{'content-type':'text/event-stream'}});
+            }
+            return Response.json({choices:[{finish_reason:'stop',message:{content:'完整的外部线路记忆'}}]});
+        };
+        f.context.mainApi = 'openai';
+        f.context.generate = async () => {
+            f.api.onGenerationAfterCommands('quiet', {}, false);
+            const core = f.context.chat.filter(message => !message.is_system).map((message,index) => ({...message,index}));
+            f.interceptor(core, 120000, () => assert.fail('unexpected abort'), 'quiet');
+            const messages = core.map(message => ({role:message.is_user?'user':'assistant',content:message.mes}));
+            await f.context.eventSource.emit('prompt-ready', {chat:messages,dryRun:false});
+            const payload = {type:'quiet',model:'main-model',messages,custom_prompt_post_processing:'strict',secret_id:'main-secret'};
+            f.api.onMainApiRequest(payload);
+            const response = await f.sandbox.fetch('/api/backends/chat-completions/generate', {body:JSON.stringify(payload)});
+            return (await response.json()).choices[0].message.content;
+        };
+        if (operation === 'automatic') {
+            f.api.evaluate('assemblePrompt = async () => ({}); countAssembledPrompt = async () => __fixtures.book().entries[0] ? 1000 : 90000;');
+            await f.api.checkAfterReply({chatId:'chat-a',characterId:0,locked:false});
+        } else assert.equal(await f.api.runLargeSummary({manual:true,operation:operation==='compress'?'compress':'summary'}), true);
+        assert.equal(calls, 1);
+        assert.equal(resolutions, 1);
+        assert.match(bookEntry(f).content, /外部线路记忆/);
+        assert.deepEqual(f.executed, ['/hide 0-9']);
+        assert.equal(f.sandbox.window.MeowLargeSummary.getState().externalRoute.label, '线路测试');
+        assert.equal(f.api.state().sendLockDepth, 0);
+    });
+}
+
+for (const failure of ['missing', 'rejected', 'invalid']) test(`external ${failure} fails closed without creating a summary or hiding history`, async () => {
+    const f = await fixture({apiMode:'external'});
+    f.prepareSummary({nativeRequest:true});
+    if (failure !== 'missing') f.sandbox.window.MeowLargeSummary.setExternalRoute({id:'test',label:'test',resolve:async () => {
+        if (failure === 'rejected') throw new Error('secret error should not surface');
+        return {chat_completion_source:'custom'};
+    }});
+    f.context.generate = async () => assert.fail('no model call');
+    assert.equal(await f.api.runLargeSummary({manual:true}), undefined);
+    assert.match(f.controls.get('.als-status').textContent, /外部线路未就绪/);
+    assert.doesNotMatch(f.controls.get('.als-status').textContent, /secret error/);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.executed.length, 0);
+    assert.equal(f.api.state().settings.apiMode, 'external');
+    assert.equal(f.api.state().sendLockDepth, 0);
+});
+
+for (const failure of ['changed-request', 'missing-history']) test(`external ${failure} blocks the actual request before sending`, async () => {
+    const f = await fixture({apiMode:'external'});
+    f.prepareSummary({nativeRequest:true,coverage:true});
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({id:'test',label:'test',resolve:async () => ({chat_completion_source:'custom',model:'test'})});
+    const original = f.sandbox.fetch;
+    let calls = 0;
+    f.sandbox.fetch = async (url, init) => {
+        if (url.includes('/generate')) calls++;
+        return original(url, init);
+    };
+    f.context.generate = async () => {
+        f.api.onGenerationAfterCommands('quiet', {}, false);
+        const core = f.context.chat.map((message,index) => ({...message,index}));
+        f.interceptor(core, 120000, () => assert.fail('unexpected abort'), 'quiet');
+        const messages = core.slice(failure === 'missing-history' ? 25 : 0).map(message => ({role:message.is_user?'user':'assistant',content:message.mes}));
+        await f.context.eventSource.emit('prompt-ready', {chat:messages,dryRun:false});
+        const payload = {type:'quiet',messages};
+        f.api.onMainApiRequest(payload);
+        if (failure === 'changed-request') { payload.messages = [{role:'user',content:'altered'}]; payload.model = 'main'; }
+        return await f.sandbox.fetch('/api/backends/chat-completions/generate', {body:JSON.stringify(payload)});
+    };
+    await f.api.runLargeSummary({manual:true});
+    assert.equal(calls, 0);
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.executed.length, 0);
+    assert.equal(f.context.chatMetadata.auto_large_summary.coverageBlocked, true);
+    assert.equal(f.api.state().sendLockDepth, 0);
+});
+
+test('external resolution failure during compression leaves previously saved memory and visibility untouched', async () => {
+    const f = await fixture();
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary({manual:true}), true);
+    const previous = JSON.stringify(f.sandbox.__fixtures.book());
+    const writes = f.writes.length;
+    const visibility = f.context.chat.map(message => message.is_system);
+    f.api.evaluate('settings.apiMode = "external"');
+    await f.api.runLargeSummary({manual:true,operation:'compress'});
+    assert.match(f.controls.get('.als-status').textContent, /外部线路未就绪/);
+    assert.equal(f.writes.length, writes);
+    assert.equal(JSON.stringify(f.sandbox.__fixtures.book()), previous);
+    assert.deepEqual(f.context.chat.map(message => message.is_system), visibility);
+    assert.equal(f.api.state().sendLockDepth, 0);
+});
+
+test('external resolution can be cancelled even if the resolver never completes', async () => {
+    const f = await fixture({apiMode:'external'});
+    f.prepareSummary({nativeRequest:true});
+    f.sandbox.window.MeowLargeSummary.setExternalRoute({id:'test',label:'test',resolve:async () => {
+        f.api.evaluate('cancelCurrentTask()');
+        return new Promise(() => {});
+    }});
+    f.context.generate = async () => assert.fail('cancelled route must not call the model');
+    await f.api.runLargeSummary({manual:true});
+    assert.equal(f.writes.length, 0);
+    assert.equal(f.executed.length, 0);
+    assert.equal(f.api.state().sendLockDepth, 0);
+});
 
 for (const failure of ['http', 'provider', 'empty', 'cancel']) {
     test(`secondary ${failure} failures never save or hide and restore the native request flow`, async () => {
@@ -2244,6 +2420,68 @@ test('disabled startup and chat sync do not read books, create metadata, lock se
     assert.deepEqual(f.context.chatMetadata, {});
     assert.equal(f.writes.length, 0);
     assert.equal(f.notices.length, 0);
+});
+
+test('opening an automatic-summary chat only syncs memory and defers prompt counting until a reply', async () => {
+    const f = await fixture({ autoEnabled: true });
+    let syncs = 0;
+    f.sandbox.__fixtures.sync = () => { syncs++; };
+    f.api.evaluate(`syncCurrentArchive = async () => __fixtures.sync();
+        assemblePrompt = async () => { throw new Error('opening a chat must not assemble a prompt'); };
+        checkAfterReply = async () => { throw new Error('opening a chat must not check the threshold'); };`);
+    await f.api.evaluate('scheduleChatSync()');
+    assert.equal(syncs, 1);
+    assert.equal(f.api.state().sendLockDepth, 0);
+    assert.ok(!f.notices.some(notice => notice.kind === 'error'));
+});
+
+test('reopening an existing chat defers historical hashing, but a summary checks history before generating', async () => {
+    const f = await fixture();
+    f.api.evaluate('__fixtures.activate = setArchiveActivation;');
+    f.prepareSummary();
+    assert.equal(await f.api.runLargeSummary({manual:true}), true);
+    const originalBook = JSON.stringify(f.sandbox.__fixtures.book());
+    const originalCommands = [...f.executed];
+    f.context.chat[0].mes += ' changed while closed';
+    f.api.evaluate(`setArchiveActivation = __fixtures.activate;
+        activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};
+        renderDirectory = async () => {};
+        __fixtures.reviews = 0; __fixtures.review = updateSourceReview;
+        updateSourceReview = (...args) => { __fixtures.reviews++; return __fixtures.review(...args); };
+        requestMainApiSummary = async () => { throw new Error('must not generate from stale memory'); };`);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(f.api.evaluate('__fixtures.reviews'), 0);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceChanged, undefined);
+    f.api.evaluate('onChatContentChanged(30)');
+    assert.equal(f.api.evaluate('__fixtures.reviews'), 0);
+    await f.api.runLargeSummary({manual:true});
+    assert.ok(f.api.evaluate('__fixtures.reviews') > 0);
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceChanged, true);
+    assert.match(f.controls.get('.als-status').textContent, /已有总结对应的原文已改变/);
+    assert.deepEqual(f.executed, originalCommands);
+    assert.equal(JSON.stringify(f.sandbox.__fixtures.book()), originalBook);
+    f.context.chat[0].mes = f.context.chat[0].mes.replace(' changed while closed', '');
+    await f.api.evaluate('syncCurrentArchive({reviewSource:true})');
+    assert.equal(f.context.chatMetadata.auto_large_summary.sourceChanged, undefined);
+});
+
+test('opening a new chat disables old memory without scanning old history', async () => {
+    const f = await fixture();
+    await f.api.evaluate('ensureArchive()');
+    const old = ownedSummaryEntry(0, 'archive-a');
+    old.content = '<star_cot>old reasoning</star_cot>previous memory';
+    old.extensions.auto_large_summary.records[0].content = old.content;
+    await f.context.saveWorldInfo('喵喵大总结世界书', {entries:{0:old}});
+    f.sandbox.crypto.randomUUID = () => 'archive-new';
+    f.setContext({...f.context,chatId:'new-chat',chat:[{mes:'opening',is_system:false}],chatMetadata:{}});
+    f.api.evaluate(`activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};
+        updateSourceReview = () => { throw new Error('new chat must not inspect old source'); };`);
+    await f.api.evaluate('syncCurrentArchive()');
+    const persisted = f.sandbox.__fixtures.book().entries[0];
+    assert.equal(persisted.disable, true);
+    assert.equal(persisted.constant, false);
+    assert.equal(persisted.content, old.content, 'unrelated maintenance is deferred');
+    f.api.evaluate('onChatContentChanged(0)');
 });
 
 test('turning off invalidates an already queued chat sync and releases its lock', async () => {
@@ -2891,8 +3129,8 @@ test('chat activation disables other archives and keeps recursion prevention on 
     assert.equal(switched[1].disable, false);
 });
 
-for (const [count, onOpen, armed, expected] of [[59000, false, true, 0], [61000, false, true, 1], [80000, true, false, 1], [80000, false, false, 0]]) {
-    test(`threshold ${count}, onOpen=${onOpen}, armed=${armed} schedules ${expected} summary`, async () => {
+for (const [count, armed, expected] of [[59000, true, 0], [61000, true, 1], [80000, false, 0]]) {
+    test(`reply threshold ${count}, armed=${armed} schedules ${expected} summary`, async () => {
         const f = await fixture();
         await f.api.evaluate('ensureArchive()');
         f.context.chatMetadata.auto_large_summary.autoTriggerArmed = armed;
@@ -2900,7 +3138,7 @@ for (const [count, onOpen, armed, expected] of [[59000, false, true, 0], [61000,
             assemblePrompt = async () => ({}); countAssembledPrompt = async () => ${count};
             runLargeSummary = async () => { __fixtures.calls++; return false; };`);
         f.api.lockSending();
-        await f.api.checkAfterReply({ chatId: 'chat-a', characterId: 0, onOpen, locked: true });
+        await f.api.checkAfterReply({ chatId: 'chat-a', characterId: 0, locked: true });
         assert.equal(f.api.evaluate('__fixtures.calls'), expected);
         assert.equal(f.api.state().sendLockDepth, 0);
     });
