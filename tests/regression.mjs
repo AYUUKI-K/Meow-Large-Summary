@@ -4642,6 +4642,25 @@ test('a re-imported book clears the loss; an unsettled or pending-branch chat wa
     f.api.evaluate('pendingChatSync = 0');
 });
 
+test('a branch of a never-summarized chat settles without a book and does not block sending', async () => {
+    const f = await fixture();
+    f.api.evaluate('updateWorldBookStatus = async () => {}; renderDirectory = async () => {};');
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.ok(f.context.chatMetadata.auto_large_summary?.archiveId);
+    assert.deepEqual(f.context.getWorldInfoNames(), []);
+    const branch = { ...f.context, chatId: 'branch-unsummarized', chatMetadata: structuredClone(f.context.chatMetadata) };
+    f.setContext(branch);
+    await f.api.evaluate('syncCurrentArchive()');
+    const archive = branch.chatMetadata.auto_large_summary;
+    assert.ok(archive.branch, 'switching to a copied chat is treated as a branch');
+    assert.equal(archive.branch?.pending, false, 'no book means no parent memory to wait for');
+    assert.equal(archive.round, 0);
+    assert.equal(f.writes.length, 0, 'settling a branch never creates the book');
+    let aborted = false;
+    f.interceptor([], 1000, () => { aborted = true; }, 'normal');
+    assert.equal(aborted, false, 'the branch must not wait forever for a summary that cannot exist');
+});
+
 test('the chat backup follows world-book edits and is created for older summaries on first open', async () => {
     const { f, archive } = await summarizedChat();
     const edited = structuredClone(f.sandbox.__fixtures.book());

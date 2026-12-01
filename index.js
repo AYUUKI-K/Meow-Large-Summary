@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.8.0';
+const EXTENSION_VERSION = '1.8.1';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -3352,10 +3352,12 @@ async function syncCurrentArchive({ reviewSource = false } = {}) {
     }
     let existing = await prepareWorldBook(context, settings.worldBookName, { create: false });
     if (!stillEnabled()) return;
-    if (existing && archiveInfo) {
+    if (archiveInfo) {
         const initializingBranch = Boolean(archiveInfo.archive.branch?.pending);
-        await initializeBranchArchive(context, archiveInfo, existing);
-        if (initializingBranch) existing = await readWorldBookData(context, settings.worldBookName);
+        // No book means the parent had no memory to inherit; the branch still has to settle,
+        // or memoryBlockReason() would hold every send.
+        await initializeBranchArchive(context, archiveInfo, existing ?? { entries: {} });
+        if (initializingBranch && existing) existing = await readWorldBookData(context, settings.worldBookName);
     }
     if (!stillEnabled()) return;
     const matchingEntry = existing && archiveInfo && listOwnedEntries(existing)
