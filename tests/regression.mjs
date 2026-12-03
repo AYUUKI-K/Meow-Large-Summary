@@ -4678,3 +4678,66 @@ test('the chat backup follows world-book edits and is created for older summarie
     await f.api.evaluate('syncCurrentArchive()');
     assert.equal(saves, 1, 'an unchanged backup is not saved again');
 });
+
+// 1.8.2 (reported by a user): "回到默认设置" also reset the book name, every chat
+// opened afterwards silently lost its memory with the old floors still hidden,
+// and the cursor was wiped. Renaming back has to reconnect on its own.
+async function twoBookFixture() {
+    const f = await fixture({ worldBookName: '大总结世界书' });
+    const books = new Map([['大总结世界书', { entries: { 0: { ...ownedSummaryEntry(0, 'archive-a'), constant: false, disable: true } } }]]);
+    f.context.getWorldInfoNames = () => [...books.keys()];
+    f.context.saveWorldInfo = async (name, data) => { f.writes.push({ name, data: structuredClone(data) }); books.set(name, structuredClone(data)); };
+    f.sandbox.fetch = async (url, init) => {
+        const name = JSON.parse(init.body).name;
+        return books.has(name) ? new Response(JSON.stringify(books.get(name))) : new Response('not found', { status: 404 });
+    };
+    for (let i = 0; i <= 5; i++) f.context.chat[i].is_system = true;
+    f.context.chatMetadata.auto_large_summary = { archiveId: 'archive-a', cardKey: 'a.png', chatId: 'chat-a', chatName: 'chat-a',
+        characterName: '角色 A', worldBookName: '大总结世界书', lastSummarizedThrough: 5, round: 1, autoTriggerArmed: true };
+    f.api.evaluate('activateWorldBook = async () => {}; updateWorldBookStatus = async () => {};');
+    const lit = name => {
+        const lore = { globalLore: Object.values(books.get(name)?.entries ?? {}).map(e => ({ ...e, world: name })), characterLore: [], chatLore: [], personaLore: [] };
+        f.api.evaluate('lightCurrentMemory')(lore);
+        return lore.globalLore.filter(e => !e.disable && e.constant).map(e => e.uid);
+    };
+    const rename = async name => {
+        f.api.evaluate(`settingsDraft.worldBookName = ${JSON.stringify(name)}`);
+        await f.api.saveSettingsDraft();
+        await f.api.evaluate('chatSyncChain');
+    };
+    await f.api.evaluate('scheduleChatSync()');
+    return { f, books, lit, rename, archive: () => f.context.chatMetadata.auto_large_summary };
+}
+
+test('resetting settings keeps the summary book name', async () => {
+    const reset = source.slice(source.indexOf("'.als-settings-reset').addEventListener"));
+    assert.match(reset.slice(0, reset.indexOf('});')), /settingsDraft\.worldBookName = settings\.worldBookName;/);
+});
+
+test('a book name without this chat holds sends instead of silently forgetting, and renaming back reconnects', async () => {
+    const { f, lit, rename, archive } = await twoBookFixture();
+    assert.deepEqual(lit('大总结世界书'), [0]);
+    await rename('喵喵大总结世界书');
+    assert.equal(archive().memoryLost?.book, '大总结世界书');
+    assert.match(f.api.evaluate('memoryBlockReason()'), /从“大总结世界书”改成了“喵喵大总结世界书”/);
+    assert.equal(f.context.chat.filter(m => m.is_system).length, 6, 'summarized floors stay hidden until the user chooses');
+    assert.equal(f.api.evaluate('canSummarize()'), false);
+    await rename('大总结世界书');
+    assert.equal(archive().memoryLost, undefined);
+    assert.equal(archive().bookMovedFrom, undefined);
+    assert.equal(archive().lastSummarizedThrough, 5);
+    assert.equal(archive().round, 1);
+    assert.equal(archive().worldBookName, '大总结世界书');
+    assert.equal(f.api.evaluate('memoryBlockReason()'), '');
+    assert.deepEqual(lit('大总结世界书'), [0]);
+});
+
+test('moving to a book that already holds this chat takes it over without a lost state', async () => {
+    const { f, books, lit, rename, archive } = await twoBookFixture();
+    books.set('新书', structuredClone(books.get('大总结世界书')));
+    await rename('新书');
+    assert.equal(archive().memoryLost, undefined);
+    assert.equal(archive().lastSummarizedThrough, 5);
+    assert.equal(f.api.evaluate('memoryBlockReason()'), '');
+    assert.deepEqual(lit('新书'), [0]);
+});

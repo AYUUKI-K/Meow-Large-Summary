@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.8.1';
+const EXTENSION_VERSION = '1.8.2';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -1456,15 +1456,11 @@ async function ensureArchive(context = getContext()) {
     }
     if (archive.chatIntegrity !== integrity || archive.chatId !== current.chatId) changed = true;
     archive.chatIntegrity = integrity;
+    // 1.8.2: a renamed book no longer wipes the cursor. readCurrentMemory looks
+    // for this chat in the new book: found → it takes over; missing → the memory
+    // counts as lost and the user picks a recovery. Renaming back reconnects.
     if (archive.worldBookName && archive.worldBookName !== settings.worldBookName) {
-        archive.lastSummarizedThrough = -1;
-        archive.round = 0;
-        archive.autoTriggerArmed = true;
-        archive.summaryStillOverThreshold = false;
-        delete archive.sourceDigest;
-        delete archive.sourceChanged;
-        delete archive.sourceChangeAcknowledgement;
-        delete archive.coverageBlocked;
+        if (archive.round > 0 && !archive.memoryLost) archive.bookMovedFrom ??= archive.worldBookName;
         changed = true;
     }
     if (!Number.isInteger(archive.lastSummarizedThrough)) {
@@ -1617,8 +1613,18 @@ function markMemoryLost(context, archive) {
     if (archive.memoryLost) return false;
     rememberSummaryHides(context, archive, null);
     archive.memoryLost = { round: archive.round, coveredTo: archive.lastSummarizedThrough };
+    if (archive.bookMovedFrom && archive.bookMovedFrom !== settings.worldBookName) archive.memoryLost.book = archive.bookMovedFrom;
     reconcileDeletedMemory(archive, null);
     return true;
+}
+
+// Why this chat lost its memory: the book was deleted, or the setting now
+// points at another book (the summary still sits in the old one).
+function lostCause(archive) {
+    const from = archive?.memoryLost?.book;
+    return from && from !== settings.worldBookName
+        ? `世界书名称从“${from}”改成了“${settings.worldBookName}”（总结还在旧书里，改回原名就能自动接上）`
+        : '大总结世界书被删除了';
 }
 
 // Runs on every send, so it reads only in-memory state and one DOM list.
@@ -1639,7 +1645,7 @@ function memoryBlockReason(context = getContext()) {
             syncActionState();
         }
     }
-    return archive.memoryLost ? '大总结世界书被删除了，这个聊天的总结已丢失，旧楼层仍隐藏着。为免模型失忆，已暂停发送：请点这里打开喵喵大总结，选择恢复方式。' : '';
+    return archive.memoryLost ? `${lostCause(archive)}，这个聊天的总结已丢失，旧楼层仍隐藏着。为免模型失忆，已暂停发送：请点这里打开喵喵大总结，选择恢复方式。` : '';
 }
 
 async function restoreMemoryBackup() {
@@ -2206,7 +2212,7 @@ function canSummarize(context = getContext(), automatic = false) {
         && (meta?.lastOperation?.phase === 'saved' || meta?.lastOperation?.combinedRestorePending) && !meta.lastOperation.messagesRestored;
     return Boolean(settings?.enabled && (!automatic || settings.autoEnabled !== false)
         && getCharacterAndChat(context) && !context.chatMetadata?.[MODULE_NAME]?.pendingContinuation
-        && !context.chatMetadata?.[MODULE_NAME]?.memoryLost && settings.prompt?.trim()
+        && !context.chatMetadata?.[MODULE_NAME]?.memoryLost && !context.chatMetadata?.[MODULE_NAME]?.bookMovedFrom && settings.prompt?.trim()
         && (!automatic || (!pendingHide && !context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
             && !summaryJob(context.chatMetadata?.[MODULE_NAME]?.archiveId)
             && !context.chatMetadata?.[MODULE_NAME]?.sourceChanged
@@ -3323,8 +3329,14 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
     const entry = listOwnedEntries(book).find(item => entryMetadata(item)?.archiveId === archive.archiveId
         && entryMetadata(item)?.cardKey === archiveInfo.cardKey) ?? null;
     let changed = false;
-    if (book) changed = reconcileArchiveMetadata(archive, entry, { reviewSource });
-    else if (archive.round > 0) changed = markMemoryLost(context, archive);
+    const movedFrom = archive.bookMovedFrom;
+    if (movedFrom) { delete archive.bookMovedFrom; changed = true; }
+    const found = Boolean(entry?.content?.trim());
+    if (book && (found || !movedFrom || !(archive.round > 0))) changed = reconcileArchiveMetadata(archive, entry, { reviewSource }) || changed;
+    else if (archive.round > 0 && markMemoryLost(context, archive)) {
+        if (movedFrom && movedFrom !== settings.worldBookName) archive.memoryLost.book = movedFrom;
+        changed = true;
+    }
     // The book came back (re-imported, or restored by hand): its entry wins.
     if (archive.memoryLost && entry?.content?.trim()) { delete archive.memoryLost; changed = true; }
     if (backupMemory(archive, entry) || changed) await context.saveMetadata?.();
@@ -3403,7 +3415,7 @@ function scheduleChatSync({ reviewSource = false } = {}) {
         setStatus(context.chatMetadata?.[MODULE_NAME]?.pendingContinuation ? '接续总结尚未确认，请在当前聊天重试导入。'
                 : context.chatMetadata?.[MODULE_NAME]?.branch?.needsRebuild
                 ? '本分支的旧总结跨过分叉点或缺少来源信息，请从分支原文重建。'
-                : context.chatMetadata?.[MODULE_NAME]?.memoryLost ? '大总结世界书被删除，这个聊天的总结已丢失，请选择恢复方式。'
+                : context.chatMetadata?.[MODULE_NAME]?.memoryLost ? `${lostCause(context.chatMetadata[MODULE_NAME])}，这个聊天的总结已丢失，请选择恢复方式。`
                 : current ? (settings.autoEnabled ? '总结条目已同步。' : '自动总结已暂停，可手动总结；已有总结继续注入。') : '请选择角色卡的聊天存档。');
     });
     chatSyncChain = operation.catch(error => {
@@ -4168,7 +4180,7 @@ function syncActionState() {
     }
     const actionContext = !settings.enabled ? '启用插件后可整理；记录页仍可查看历史。'
         : externalUnavailable ? '外部线路未就绪：需要蓝图预设的副 API 中心。'
-        : lost ? `大总结世界书被删除，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
+        : lost ? `${lostCause(archive)}，这个聊天的总结丢失了，旧楼层仍隐藏着。选择前暂停发送。${canRestoreBackup
             ? '聊天存档里有总结备份，可以原样恢复，不调用模型。' : '这份总结没有备份（1.8.0 之前保存的），可以恢复隐藏的原文，之后的总结会重新整理。'}`
         : archive?.pendingContinuation ? `接续记忆尚未写入，请检查世界书“${archive.pendingContinuation.bookName}”并刷新。`
         : archive?.pendingSummarySave ? '上次写入结果尚未确认，请先刷新世界书状态。'
@@ -4603,6 +4615,8 @@ async function renderSettings() {
         ui.querySelector('.als-model-status').textContent = '填好 URL 和 Key 后，喵喵会帮你拉取模型。';
         settingsDraft = Object.fromEntries(SETTING_FIELDS.map(key => [key, structuredClone(DEFAULT_SETTINGS[key])]));
         settingsDraft.enabled = settings.enabled;
+        // The book name is where the memories live, not a preference: resetting must not move them.
+        settingsDraft.worldBookName = settings.worldBookName;
         populateSettingsDraft();
     });
     ui.querySelector('.als-update-check').addEventListener('click', () => void checkForUpdate());
