@@ -841,7 +841,8 @@ test('integration manual summary overrides this run only and preserves unsaved s
     const before = structuredClone(f.api.state().settings);
     assert.equal(await f.sandbox.window.MeowLargeSummary.runManual({ mode: 'merged' }), true);
     assert.equal(f.sandbox.__fixtures.usedPrompt, 'merged-template');
-    assert.deepEqual(structuredClone(f.api.state().settings), before);
+    // The marker index is bookkeeping for the saved entry, not a user setting.
+    assert.deepEqual({ ...structuredClone(f.api.state().settings), entryIndex: undefined }, { ...before, entryIndex: undefined });
     assert.equal(f.api.evaluate('settingsDraft.keepRecent'), 7);
     assert.equal(bookEntry(f).extensions.auto_large_summary.records.at(-1).mode, 'merged');
     assert.deepEqual(f.executed, ['/hide 0-9']);
@@ -1280,7 +1281,8 @@ test('failed save-and-use rolls back runtime, preserves drafts, and can retry an
     f.context.suppressSaveConfirmation = true;
     c('.als-prompt').value = '失败后继续编辑';
     await f.api.savePromptDraft({ use: true });
-    assert.deepEqual(structuredClone(f.api.state().settings), before);
+    // The marker index is bookkeeping for the saved entry, not a user setting.
+    assert.deepEqual({ ...structuredClone(f.api.state().settings), entryIndex: undefined }, { ...before, entryIndex: undefined });
     assert.equal(c('.als-prompt').value, '失败后继续编辑');
     assert.equal(f.api.evaluate('settingsDraft.mode'), 'merged');
     assert.equal(f.api.evaluate('settingsDraft.threshold'), 95000);
@@ -4517,7 +4519,8 @@ test('integration template override runs once without saving and new options are
     assert.ok(api.getState().capabilities.includes('compress'));
     assert.equal(await api.runManual({ mode: 'merged', template: '蓝图的单次模板' }), true);
     assert.equal(f.sandbox.__fixtures.usedPrompt, '蓝图的单次模板');
-    assert.deepEqual(structuredClone(f.api.state().settings), before);
+    // The marker index is bookkeeping for the saved entry, not a user setting.
+    assert.deepEqual({ ...structuredClone(f.api.state().settings), entryIndex: undefined }, { ...before, entryIndex: undefined });
     await assert.rejects(api.runManual({ operation: 'compact', template: 'x' }), /template/);
     await assert.rejects(api.runManual({ template: '  ' }), /template/);
     await assert.rejects(api.runManual({ operation: 'summary', target: 3000 }), /target/);
@@ -4659,6 +4662,98 @@ test('a branch of a never-summarized chat settles without a book and does not bl
     let aborted = false;
     f.interceptor([], 1000, () => { aborted = true; }, 'normal');
     assert.equal(aborted, false, 'the branch must not wait forever for a summary that cannot exist');
+});
+
+// 1.8.3: other world-book editors (酒馆助手-based managers) rebuild every entry
+// from a fixed field list and drop `extensions`, so the whole book lost its marker.
+function stripMarkers(book) {
+    const copy = structuredClone(book);
+    for (const entry of Object.values(copy.entries)) delete entry.extensions;
+    return copy;
+}
+
+async function strippedChat({ withIndex = true, oldCursorReset = false } = {}) {
+    const ctx = await summarizedChat();
+    const { f, name, archive } = ctx;
+    ctx.saved = bookEntry(f);
+    if (!withIndex) delete f.api.state().settings.entryIndex;
+    const edited = stripMarkers(f.sandbox.__fixtures.book());
+    Object.values(edited.entries)[0].content += '\n手改了一句';
+    await f.context.saveWorldInfo(name, edited);
+    if (oldCursorReset) Object.assign(archive, { round: 0, lastSummarizedThrough: -1, sourceEnd: null, sourceDigest: undefined });
+    f.writes.length = 0;
+    return ctx;
+}
+
+test('a book whose markers another editor stripped is recognised again from the marker index', async () => {
+    const { f, name, archive, saved } = await strippedChat();
+    assert.ok(f.api.state().settings.entryIndex[name][saved.uid], 'every saved summary is indexed in the extension settings');
+    assert.equal(f.api.state().settings.entryIndex[name][saved.uid].meta.records, undefined, 'the index stays light');
+    const read = await f.api.evaluate(`readWorldBookData(getContext(), settings.worldBookName)`);
+    assert.equal(f.api.evaluate('summaryRows')(read).length, 1, 'the records page lists it again');
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(archive.round, 1);
+    assert.equal(archive.lastSummarizedThrough, 9, 'the cursor is kept, so hidden floors are not forgotten');
+    assert.equal(f.writes.length, 1, 'the restored marker is written back once');
+    const repaired = bookEntry(f);
+    assert.equal(repaired.extensions.auto_large_summary.archiveId, archive.archiveId);
+    assert.match(repaired.content, /手改了一句/, 'the hand edit is kept');
+    assert.equal(repaired.disable, true);
+    f.options = [{ textContent: name, selected: true }];
+    assert.equal(f.send(), false);
+    assert.deepEqual(litUids(f), [repaired.uid]);
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(f.writes.length, 1, 'a whole book is not written again');
+});
+
+test('ST still holding the stripped copy injects the current memory once the chat has read it', async () => {
+    const { f, archive } = await strippedChat();
+    const stripped = f.sandbox.__fixtures.book().entries;
+    f.context.saveWorldInfo = async () => { throw new Error('offline'); };
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(archive.round, 1, 'a failed write-back still keeps the cursor');
+    assert.deepEqual(litUids(f, stripped), [Number(Object.keys(stripped)[0])]);
+});
+
+test('a chat adopts its unmarked entry without an index, even after an older version reset the cursor', async () => {
+    const { f, archive, saved } = await strippedChat({ withIndex: false, oldCursorReset: true });
+    const before = await f.api.evaluate(`readWorldBookData(getContext(), settings.worldBookName)`);
+    assert.equal(f.api.evaluate('summaryRows')(before).length, 0);
+    const orphans = f.api.evaluate('summaryRows')(f.api.evaluate('markOrphanEntries')(before));
+    assert.equal(orphans.length, 1, 'the records page still shows the unmarked summary');
+    assert.equal(orphans[0].meta.orphan, true);
+    assert.equal(orphans[0].meta.cardKey, 'a.png');
+    assert.equal(orphans[0].meta.chatName, 'chat-a');
+    await f.api.evaluate('syncCurrentArchive()');
+    const adopted = bookEntry(f);
+    const meta = adopted.extensions.auto_large_summary;
+    assert.equal(meta.archiveId, archive.archiveId);
+    assert.equal(meta.orphan, undefined);
+    assert.equal(meta.coveredTo, saved.extensions.auto_large_summary.coveredTo, 'coverage comes from the chat backup');
+    assert.equal(archive.lastSummarizedThrough, 9);
+    assert.equal(archive.round, 1);
+    assert.ok(f.api.state().settings.entryIndex[f.api.state().settings.worldBookName][adopted.uid]);
+});
+
+test('saving a stripped book while the chat is open does not count as deleting the memory', async () => {
+    const { f, name, archive } = await strippedChat({ withIndex: false });
+    await f.api.evaluate(`onWorldBookUpdated(${JSON.stringify(name)})`);
+    assert.equal(archive.round, 1);
+    assert.equal(archive.lastSummarizedThrough, 9);
+    assert.ok(f.api.evaluate('currentSummaryEntry'), 'the edited text is still the current memory');
+    assert.match(f.api.evaluate('currentSummaryEntry.content'), /手改了一句/);
+});
+
+test('unmarked entries that belong to nobody are never claimed by another chat', async () => {
+    const { f, name, archive } = await strippedChat({ withIndex: false });
+    const book = f.sandbox.__fixtures.book();
+    Object.values(book.entries)[0].comment = '喵喵大总结 · 角色 A · 另一个聊天';
+    Object.values(book.entries)[0].content = '别的聊天的总结';
+    await f.context.saveWorldInfo(name, book);
+    f.writes.length = 0;
+    await f.api.evaluate('syncCurrentArchive()');
+    assert.equal(f.writes.length, 0);
+    assert.equal(archive.round, 0);
 });
 
 test('the chat backup follows world-book edits and is created for older summaries on first open', async () => {

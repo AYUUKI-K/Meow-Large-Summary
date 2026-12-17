@@ -20,7 +20,7 @@ import { createSummaryJobStore, generateSummaryJob, summaryConnectionSignature }
 
 const MODULE_NAME = 'auto_large_summary';
 const ENTRY_MARKER = 'auto_large_summary';
-const EXTENSION_VERSION = '1.8.2';
+const EXTENSION_VERSION = '1.8.3';
 const SECONDARY_MAX_TOKENS = 65536;
 const SUMMARY_INJECTION_ID = 'meow_large_summary_instruction';
 
@@ -1499,6 +1499,132 @@ function entryMetadata(entry) {
     return entry?.extensions?.[ENTRY_MARKER] ?? null;
 }
 
+// Other world-book editors (酒馆助手-based managers, mobile lorebook tools)
+// rebuild every entry from a fixed field list when they save. That drops
+// `extensions`, and with it this plugin's marker on every entry of the book:
+// the comment, uid and text survive, but the plugin no longer recognises any
+// of them. Keep a light copy of each marker in the extension settings, put it
+// back whenever the book is read, and let a chat adopt an unmarked entry that
+// is named after it.
+const ENTRY_COMMENT_PREFIX = '喵喵大总结 · ';
+const INDEX_META_KEYS = ['owner', 'version', 'storageVersion', 'archiveId', 'cardKey', 'characterName', 'chatId', 'chatName',
+    'chatIntegrity', 'round', 'coveredFrom', 'coveredTo', 'createdAt', 'updatedAt', 'mode', 'sourceEnd', 'sourceDigest',
+    'parentArchiveId', 'branchPoint'];
+// Book data → uids whose marker was put back in memory and still has to be written.
+const repairedBooks = new WeakMap();
+
+function summaryComment(characterName, chatName) {
+    return `${ENTRY_COMMENT_PREFIX}${characterName} · ${chatName}`.slice(0, 100);
+}
+
+function isStrippedSummary(entry) {
+    return Boolean(entry && !isOwnedEntry(entry) && String(entry.comment ?? '').startsWith(ENTRY_COMMENT_PREFIX));
+}
+
+function restoreMarker(book, entry, meta) {
+    const extensions = entry.extensions && typeof entry.extensions === 'object' && !Array.isArray(entry.extensions) ? entry.extensions : {};
+    entry.extensions = { ...extensions, [ENTRY_MARKER]: meta };
+    if (!repairedBooks.has(book)) repairedBooks.set(book, new Set());
+    repairedBooks.get(book).add(String(entry.uid));
+}
+
+function rememberEntryIndex(name, book) {
+    if (!settings || !name || !book?.entries) return;
+    const previous = settings.entryIndex?.[name] ?? {};
+    const next = {};
+    for (const entry of Object.values(book.entries)) {
+        const meta = entryMetadata(entry);
+        if (isOwnedEntry(entry) && meta.archiveId && !meta.orphan) {
+            next[entry.uid] = { comment: String(entry.comment ?? ''),
+                meta: Object.fromEntries(INDEX_META_KEYS.filter(key => meta[key] !== undefined).map(key => [key, meta[key]])) };
+        } else if (isStrippedSummary(entry) && previous[entry.uid]) {
+            // Not matched this time (renamed by hand?): keep it for a later read.
+            next[entry.uid] = previous[entry.uid];
+        }
+    }
+    if (JSON.stringify(previous) === JSON.stringify(next)) return;
+    settings.entryIndex ??= {};
+    if (Object.keys(next).length) settings.entryIndex[name] = next;
+    else delete settings.entryIndex[name];
+    saveSettings();
+}
+
+function repairStrippedEntries(name, book) {
+    if (!settings || !book?.entries) return book;
+    const index = settings.entryIndex?.[name];
+    const stripped = Object.values(book.entries).filter(isStrippedSummary);
+    if (index && stripped.length) {
+        const claimed = new Set(listOwnedEntries(book).map(entry => entryMetadata(entry).archiveId));
+        for (const entry of stripped) {
+            let saved = index[entry.uid]?.comment === entry.comment ? index[entry.uid] : null;
+            if (!saved) {
+                const byComment = Object.values(index).filter(item => item.comment === entry.comment);
+                saved = byComment.length === 1 ? byComment[0] : null;
+            }
+            if (!saved?.meta?.archiveId || claimed.has(saved.meta.archiveId)) continue;
+            claimed.add(saved.meta.archiveId);
+            restoreMarker(book, entry, { ...saved.meta, owner: MODULE_NAME });
+        }
+    }
+    rememberEntryIndex(name, book);
+    return book;
+}
+
+// For a chat whose entry lost its marker before the index existed: take the
+// unmarked entry named after this chat (or holding its backed-up text) and
+// rebuild the marker from what the chat file remembers.
+function adoptChatEntry(book, info, archive) {
+    if (!book?.entries || !archive?.archiveId || !info?.characterName || !info.chatName) return null;
+    if (listOwnedEntries(book).some(entry => entryMetadata(entry)?.archiveId === archive.archiveId)) return null;
+    const stripped = Object.values(book.entries).filter(entry => isStrippedSummary(entry) && String(entry.content ?? '').trim());
+    const backup = archive.memoryBackup?.archiveId === archive.archiveId ? archive.memoryBackup : null;
+    const comment = summaryComment(info.characterName, info.chatName);
+    let matches = stripped.filter(entry => entry.comment === comment);
+    if (matches.length !== 1 && backup) matches = stripped.filter(entry => String(entry.content).trim() === backup.content);
+    if (matches.length !== 1) return null;
+    const [entry] = matches;
+    const known = archive.round > 0 ? archive : null;
+    const hidden = (archive.summaryHidden?.changes ?? []).map(change => change.index).filter(Number.isInteger);
+    const now = new Date().toISOString();
+    restoreMarker(book, entry, {
+        owner: MODULE_NAME, version: 1, storageVersion: 3, archiveId: archive.archiveId,
+        cardKey: info.cardKey, characterName: info.characterName, chatId: info.chatId, chatName: info.chatName,
+        chatIntegrity: archive.chatIntegrity,
+        round: known?.round ?? backup?.round ?? 1,
+        coveredFrom: backup?.coveredFrom ?? 0,
+        coveredTo: known ? known.lastSummarizedThrough : backup?.coveredTo ?? (hidden.length ? Math.max(...hidden) : -1),
+        sourceEnd: (known ?? backup)?.sourceEnd ?? null, sourceDigest: (known ?? backup)?.sourceDigest ?? null,
+        mode: backup?.mode ?? 'incremental', createdAt: backup?.createdAt ?? now, updatedAt: now, recoveredAt: now,
+    });
+    return entry;
+}
+
+// Write the restored markers back once, so the book is whole again for ST and
+// for the next read. Only called when a chat opens, never per send.
+async function persistRepairedBook(context, book) {
+    const uids = [...(repairedBooks.get(book) ?? [])];
+    if (!uids.length) return book;
+    const saved = await saveVerifiedBook(context, settings.worldBookName, book,
+        result => uids.every(uid => isOwnedEntry(result?.entries?.[uid])));
+    rememberEntryIndex(settings.worldBookName, saved);
+    return saved;
+}
+
+// Unmarked summaries no chat has adopted yet still show in the records, read-only.
+function markOrphanEntries(book) {
+    const characters = getContext()?.characters ?? [];
+    for (const entry of Object.values(book?.entries ?? {})) {
+        if (!isStrippedSummary(entry)) continue;
+        const [characterName = '未命名角色', ...rest] = String(entry.comment).slice(ENTRY_COMMENT_PREFIX.length).split(' · ');
+        const owners = characters.filter(character => String(character?.name ?? '') === characterName);
+        const cardKey = owners.length === 1 ? String(owners[0].avatar ?? characterName) : `name:${characterName}`;
+        entry.extensions = { ...(entry.extensions && typeof entry.extensions === 'object' ? entry.extensions : {}),
+            [ENTRY_MARKER]: { owner: MODULE_NAME, orphan: true, archiveId: `orphan:${entry.uid}`, cardKey, characterName,
+                chatName: rest.join(' · ') || '未知聊天', round: 1 } };
+    }
+    return book;
+}
+
 const worldBookRecordCache = new WeakMap();
 
 function archiveRecords(entry) {
@@ -1569,7 +1695,10 @@ function lightCurrentMemory(lore) {
         const entries = lore?.[key];
         if (!Array.isArray(entries)) continue;
         for (let i = 0; i < entries.length; i++) {
-            const meta = entryMetadata(entries[i]);
+            // ST's own copy of the book may still lack a marker another editor stripped.
+            const meta = entryMetadata(entries[i]) ?? (currentSummaryEntry && isStrippedSummary(entries[i])
+                && String(entries[i].uid) === String(currentSummaryEntry.uid) && entries[i].comment === currentSummaryEntry.comment
+                ? entryMetadata(currentSummaryEntry) : null);
             if (meta?.owner !== MODULE_NAME) continue;
             const active = Boolean(!lit && settled && entries[i].world === settings.worldBookName
                 && meta.archiveId === settled.archive.archiveId && meta.cardKey === settled.current.cardKey
@@ -1721,7 +1850,7 @@ async function onWorldBookUpdated(name) {
         if (revision !== worldBookEditRevision || !settings.enabled || name !== settings.worldBookName || sendLockDepth
             || getContext()?.chatMetadata?.[MODULE_NAME] !== archive || previousEntry !== currentSummaryEntry) return;
         const latest = listOwnedEntries(data).find(entry => entryMetadata(entry)?.archiveId === archive.archiveId
-            && entryMetadata(entry)?.cardKey === archive.cardKey) ?? null;
+            && entryMetadata(entry)?.cardKey === archive.cardKey) ?? adoptChatEntry(data, archive, archive);
         if (entryMetadata(previousEntry)?.archiveId === archive.archiveId && previousEntry.content?.trim() && !latest?.content?.trim()) {
             rememberSummaryHides(context, archive, entryMetadata(previousEntry).lastOperation);
             reconcileDeletedMemory(archive, null);
@@ -1742,7 +1871,7 @@ function buildSummaryEntry(uid, content, meta, existingEntry) {
         uid,
         key: [],
         keysecondary: [],
-        comment: `喵喵大总结 · ${meta.characterName} · ${meta.chatName}`.slice(0, 100),
+        comment: summaryComment(meta.characterName, meta.chatName),
         content,
         constant: false,
         vectorized: false,
@@ -1800,7 +1929,7 @@ function consolidateArchive(data, archiveId, candidates = listOwnedEntries(data)
         createdAt: first.createdAt, updatedAt: last.updatedAt ?? last.createdAt,
         mode: records.at(-1)?.mode ?? 'incremental',
     };
-    entry.comment = `喵喵大总结 · ${last.characterName} · ${last.chatName}`.slice(0, 100);
+    entry.comment = summaryComment(last.characterName, last.chatName);
     // All earlier AI replies remain in records, within the original entry.
     for (const old of entries.slice(1)) delete data.entries[old.uid];
     return { entry, changed: true };
@@ -1875,7 +2004,7 @@ async function prepareWorldBook(context, name, { create = true, readOnly = false
 }
 
 async function readWorldBookData(context, name) {
-    return await readWorldBook(context, name, { signal: activeRun?.controller?.signal });
+    return repairStrippedEntries(name, await readWorldBook(context, name, { signal: activeRun?.controller?.signal }));
 }
 
 async function initializeBranchArchive(context, archiveInfo, data) {
@@ -3326,8 +3455,19 @@ async function readCurrentMemory(context, archiveInfo, book, { reviewSource = fa
         try { await context.saveMetadata(); }
         catch (error) { archive.pendingContinuation = pending; throw error; }
     }
-    const entry = listOwnedEntries(book).find(item => entryMetadata(item)?.archiveId === archive.archiveId
+    const findEntry = data => listOwnedEntries(data).find(item => entryMetadata(item)?.archiveId === archive.archiveId
         && entryMetadata(item)?.cardKey === archiveInfo.cardKey) ?? null;
+    let entry = findEntry(book) ?? adoptChatEntry(book, archiveInfo, archive);
+    if (book && repairedBooks.get(book)?.size) {
+        try {
+            book = await persistRepairedBook(context, book);
+            entry = findEntry(book);
+        } catch (error) {
+            // The markers stay restored in memory; the next open tries the write again.
+            console.warn('[喵喵大总结] 未能把恢复的总结标记写回世界书', error);
+        }
+        if (!isSameArchive(getContext(), archiveInfo, context.characterId)) return null;
+    }
     let changed = false;
     const movedFrom = archive.bookMovedFrom;
     if (movedFrom) { delete archive.bookMovedFrom; changed = true; }
@@ -3486,7 +3626,7 @@ function showSummary(entry, { refresh = false } = {}) {
 function updateRecordImportActions(entry) {
     const context = getContext();
     const meta = entryMetadata(entry);
-    const fullSummary = meta && ui.querySelector('.als-history-select')?.value === 'all'
+    const fullSummary = meta && !meta.orphan && ui.querySelector('.als-history-select')?.value === 'all'
         && meta.cardKey === getCharacterAndChat(context)?.cardKey && entry.content?.trim();
     setUiHidden('.als-record-recovery', !fullSummary || !meta.lastOperation || hasWorldBookEdit(entry) || meta.archiveId !== context.chatMetadata?.[MODULE_NAME]?.archiveId);
     for (const [selector, visible] of [
@@ -3645,7 +3785,7 @@ async function renderDirectory({ reload = true } = {}) {
         try {
             const data = await prepareWorldBook(getContext(), bookName, { create: false, readOnly: true });
             if (request !== directoryRequest || bookName !== settings.worldBookName) return;
-            directoryData = data ?? { entries: {} };
+            directoryData = markOrphanEntries(data ?? { entries: {} });
             directoryBookName = bookName;
         } catch (error) {
             if (request !== directoryRequest) return;
@@ -3714,6 +3854,7 @@ async function renderDirectory({ reload = true } = {}) {
             const metadata = createElement('span', 'als-archive-meta');
             metadata.append(createElement('span', '', `${archiveRecords(row.entry).length} 次记录`));
             if (row.meta.archiveId === getContext()?.chatMetadata?.[MODULE_NAME]?.archiveId) metadata.append(createElement('span', 'als-archive-current', '当前存档'));
+            if (row.meta.orphan) metadata.append(createElement('span', 'als-archive-current', '打开这个聊天即可接回'));
             const date = new Date(row.meta.updatedAt ?? row.meta.createdAt);
             if (Number.isFinite(date.getTime())) metadata.append(createElement('span', '', date.toLocaleDateString('zh-CN')));
             copy.append(name, metadata);
@@ -3730,6 +3871,7 @@ async function renderDirectory({ reload = true } = {}) {
             remove.addEventListener('click', () => void deleteSummarySelection({ selection: {
                 uid: row.entry.uid, archiveId: row.meta.archiveId, bookName,
             } }).catch(error => notify('error', error.message)));
+            remove.hidden = Boolean(row.meta.orphan);
             item.append(line, remove);
             details.append(item);
         }
@@ -4770,7 +4912,7 @@ async function renderSettings() {
         directoryPage = 0;
         await showTab('directory');
         if (getCharacterAndChat()?.chatId !== current.chatId || getCharacterAndChat()?.cardKey !== current.cardKey) return;
-        if (!summaryRows(directoryData).some(row => row.meta.cardKey === current.cardKey && row.entry.content?.trim())) {
+        if (!summaryRows(directoryData).some(row => !row.meta.orphan && row.meta.cardKey === current.cardKey && row.entry.content?.trim())) {
             notify('info', '这个角色还没有可导入的旧档总结。');
             return;
         }
@@ -4814,7 +4956,7 @@ async function renderSettings() {
         ui.querySelector('.als-preview').value = event.target.value === 'all' ? entry.content ?? '' : record?.content ?? '';
         ui.querySelector('.als-preview').scrollTop = 0;
         ui.querySelector('.als-record-detail').textContent = sourceDescription(event.target.value === 'all' ? activeRecords(archiveRecords(entry)).at(-1) : record);
-        ui.querySelector('.als-delete-round').disabled = !settings.enabled || event.target.value === 'all' || Boolean(sendLockDepth);
+        ui.querySelector('.als-delete-round').disabled = !settings.enabled || event.target.value === 'all' || Boolean(sendLockDepth) || Boolean(entryMetadata(entry)?.orphan);
         updateRecordImportActions(entry);
         updateSummaryDisplay();
     });
